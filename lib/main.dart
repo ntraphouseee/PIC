@@ -1,24 +1,55 @@
+import 'dart:async';
+
 import 'package:camera/camera.dart' show availableCameras;
+import 'package:flutter/foundation.dart' show FlutterError, kDebugMode;
 import 'package:material_ui/material_ui.dart';
 
 import 'screens/camera_screen.dart';
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+void main() {
+  // `runZonedGuarded` is the last line of defense: it catches *any*
+  // uncaught, asynchronous error anywhere in the app (including ones
+  // thrown by native plugin callbacks outside of Flutter's own error
+  // zone) and simply logs it instead of letting it propagate and
+  // potentially terminate the isolate/app.
+  runZonedGuarded(
+    () async {
+      WidgetsFlutterBinding.ensureInitialized();
 
-  // Check once, at app start, whether this device even exposes a camera at
-  // the OS level (e.g. absent on some emulators/desktops). Runtime
-  // permission handling (user denying access) is handled separately inside
-  // `CameraScreen`.
-  var hasCamera = true;
-  try {
-    final cameras = await availableCameras();
-    hasCamera = cameras.isNotEmpty;
-  } catch (_) {
-    hasCamera = false;
-  }
+      // Route framework-level errors (e.g. widget build exceptions) to the
+      // same safe logging path instead of the default red-screen-of-death
+      // being the only thing the user ever sees on a release build.
+      FlutterError.onError = (FlutterErrorDetails details) {
+        FlutterError.presentError(details);
+        if (kDebugMode) {
+          // ignore: avoid_print
+          print('FlutterError: ${details.exceptionAsString()}');
+        }
+      };
 
-  runApp(AestheticCamApp(hasCamera: hasCamera));
+      // Check once, at app start, whether this device even exposes a camera
+      // at the OS level (e.g. absent on some emulators/desktops). Runtime
+      // permission handling (user denying access) is handled separately
+      // inside `CameraScreen`. This call is intentionally wrapped in its own
+      // try-catch so a platform-channel failure here can never prevent
+      // `runApp()` from being reached.
+      var hasCamera = true;
+      try {
+        final cameras = await availableCameras();
+        hasCamera = cameras.isNotEmpty;
+      } catch (_) {
+        hasCamera = false;
+      }
+
+      runApp(AestheticCamApp(hasCamera: hasCamera));
+    },
+    (error, stackTrace) {
+      if (kDebugMode) {
+        // ignore: avoid_print
+        print('Uncaught zone error: $error\n$stackTrace');
+      }
+    },
+  );
 }
 
 /// Root widget: minimalist dark theme, then straight into [CameraScreen].

@@ -30,6 +30,10 @@
 	<string>Aesthetic Cam membutuhkan akses kamera untuk membantu kamu memotret dengan komposisi yang estetik.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Aesthetic Cam membutuhkan akses galeri untuk menyimpan foto hasil jepretanmu.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Aesthetic Cam membutuhkan akses galeri untuk memilih album penyimpanan foto hasil jepretanmu.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Aesthetic Cam membutuhkan akses sensor gerak (accelerometer) untuk menampilkan indikator kemiringan (waterpass) saat memotret.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -13,9 +13,31 @@ workflows:
         script: flutter build ios --release --no-codesign
       - name: Package .app into unsigned .ipa
         script: |
+          set -e
           mkdir -p build/ios/ipa/Payload
-          cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
+
+          # Use `cp -R` (capital R), not `cp -r`. On macOS/BSD, `-r` behaves
+          # like `-R -L`, which *dereferences* symbolic links while
+          # recursing. That can silently flatten/duplicate the internal
+          # structure of embedded .framework bundles under Runner.app/
+          # Frameworks, corrupting the dynamic frameworks dyld needs to
+          # resolve at launch. `-R` alone preserves every symlink exactly
+          # as Xcode produced it.
+          cp -R build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
+
+          # Fail loudly (instead of producing a broken .ipa) if Xcode did
+          # not actually embed the app's dynamic frameworks (Flutter engine,
+          # ML Kit xcframeworks, etc.) into Runner.app/Frameworks. A missing
+          # or empty Frameworks folder here is the #1 cause of an instant
+          # "dyld: Library not loaded" crash on launch after sideloading.
+          echo "Embedded frameworks in Runner.app:"
+          ls -la build/ios/ipa/Payload/Runner.app/Frameworks
+
           cd build/ios/ipa
-          zip -r Runner-unsigned.ipa Payload
+          # `-y` keeps symbolic links as symbolic links instead of zip's
+          # default behaviour of dereferencing them into duplicate regular
+          # files, protecting the exact framework bundle layout once more
+          # at the archiving step.
+          zip -qry Runner-unsigned.ipa Payload
     artifacts:
       - build/ios/ipa/Runner-unsigned.ipa

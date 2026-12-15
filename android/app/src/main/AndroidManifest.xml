@@ -11,7 +11,7 @@
         tools:replace="android:maxSdkVersion" />
 
     <application
-        android:label="aesthetic_cam"
+        android:label="PIC"
         android:name="${applicationName}"
         android:requestLegacyExternalStorage="true"
         android:icon="@mipmap/ic_launcher">

@@ -82,17 +82,47 @@ class _CameraScreenState extends State<CameraScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    // Defer every native/plugin-touching call (orientation lock, sensors,
+    // camera + ML Kit startup) until *after* the very first frame has been
+    // painted. This guarantees the user always sees something on screen
+    // before any plugin gets a chance to throw during startup, turning a
+    // potential instant force-close into a graceful, on-screen error state
+    // instead.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _bootstrap());
+  }
+
+  Future<void> _bootstrap() async {
+    await _lockOrientation();
     _listenAccelerometer();
-    _initCamera();
+    await _initCamera();
+  }
+
+  Future<void> _lockOrientation() async {
+    try {
+      // A hard timeout guards against this never-essential platform call
+      // stalling the rest of the startup sequence indefinitely in edge
+      // cases (e.g. a misbehaving embedder) -- the camera/ML Kit
+      // initialization below must never be blocked by this.
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+      ]).timeout(const Duration(seconds: 3), onTimeout: () {});
+    } catch (_) {
+      // Non-fatal: the UI still works in whatever orientation the OS gives.
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _accelSubscription?.cancel();
-    _controller?.dispose();
-    _objectDetector.close();
+    try {
+      _accelSubscription?.cancel();
+    } catch (_) {}
+    try {
+      _controller?.dispose();
+    } catch (_) {}
+    try {
+      _objectDetector.close();
+    } catch (_) {}
     super.dispose();
   }
 
@@ -103,7 +133,11 @@ class _CameraScreenState extends State<CameraScreen>
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      controller.dispose();
+      try {
+        controller.dispose();
+      } catch (_) {
+        // Ignore: the controller is being torn down regardless.
+      }
       _controller = null;
       if (mounted) setState(() => _status = _CameraStatus.initializing);
     } else if (state == AppLifecycleState.resumed) {
@@ -112,16 +146,30 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   void _listenAccelerometer() {
-    _accelSubscription =
-        accelerometerEventStream(
-          samplingPeriod: SensorInterval.uiInterval,
-        ).listen((event) {
-          // Approximate roll angle while the phone is held upright
-          // (portrait) with its back camera pointed at the subject.
-          // 0° == perfectly level.
-          final angle = math.atan2(event.x, -event.y) * 180 / math.pi;
-          if (mounted) setState(() => _tiltDegrees = angle);
-        });
+    try {
+      _accelSubscription =
+          accelerometerEventStream(
+            samplingPeriod: SensorInterval.uiInterval,
+          ).listen(
+            (event) {
+              // Approximate roll angle while the phone is held upright
+              // (portrait) with its back camera pointed at the subject.
+              // 0° == perfectly level.
+              final angle = math.atan2(event.x, -event.y) * 180 / math.pi;
+              if (mounted) setState(() => _tiltDegrees = angle);
+            },
+            onError: (Object error, StackTrace stackTrace) {
+              // The horizon leveler becomes unavailable (e.g. missing iOS
+              // NSMotionUsageDescription, no accelerometer hardware), but
+              // the rest of the camera experience keeps working normally.
+              if (mounted) setState(() => _tiltDegrees = 0);
+            },
+            cancelOnError: false,
+          );
+    } catch (_) {
+      // Never let a sensor-initialization failure take down the whole app.
+      _tiltDegrees = 0;
+    }
   }
 
   Future<void> _initCamera() async {
@@ -171,15 +219,21 @@ class _CameraScreenState extends State<CameraScreen>
     if (now.difference(_lastDetectionAt) < _detectionThrottle) return;
     _isDetecting = true;
     _lastDetectionAt = now;
-    _detectObjects(image).whenComplete(() => _isDetecting = false);
+    // `.catchError` is a deliberate extra safety net on top of the
+    // try-catch inside `_detectObjects`: it guarantees that *no* error
+    // from this per-frame pipeline (conversion, native ML Kit call, or
+    // analysis) can ever surface as an unhandled Future rejection.
+    _detectObjects(image)
+        .catchError((_) {})
+        .whenComplete(() => _isDetecting = false);
   }
 
   Future<void> _detectObjects(CameraImage image) async {
     final controller = _controller;
     if (controller == null) return;
-    final inputImage = _inputImageFromCameraImage(image, controller);
-    if (inputImage == null) return;
     try {
+      final inputImage = _inputImageFromCameraImage(image, controller);
+      if (inputImage == null) return;
       final objects = await _objectDetector.processImage(inputImage);
       if (!mounted || _screenSize == Size.zero) return;
       final guidance = _analyzer.analyze(
@@ -191,7 +245,8 @@ class _CameraScreenState extends State<CameraScreen>
       );
       if (mounted) setState(() => _guidance = guidance);
     } catch (_) {
-      // Ignore single-frame detection failures; the stream keeps going.
+      // Ignore single-frame conversion/detection failures; the camera
+      // stream keeps going and will simply try again on the next frame.
     }
   }
 
