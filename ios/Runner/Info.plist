@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Aesthetic Cam membutuhkan akses kamera untuk membantu kamu memotret dengan komposisi yang estetik.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Aesthetic Cam membutuhkan akses mikrofon karena sesi kamera iOS menyertakan audio session saat kamera aktif, meskipun aplikasi ini tidak merekam suara.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Aesthetic Cam membutuhkan akses galeri untuk menyimpan foto hasil jepretanmu.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

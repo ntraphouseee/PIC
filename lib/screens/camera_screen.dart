@@ -53,13 +53,10 @@ class _CameraScreenState extends State<CameraScreen>
     with WidgetsBindingObserver {
   CameraController? _controller;
   List<CameraDescription> _cameras = [];
-  final _objectDetector = ObjectDetector(
-    options: ObjectDetectorOptions(
-      mode: DetectionMode.stream,
-      classifyObjects: false,
-      multipleObjects: true,
-    ),
-  );
+  // Lazily created (and safely nullable) so a native ML Kit init failure on
+  // some device/build never takes the whole app down: it just disables the
+  // live composition guidance while the camera preview keeps working.
+  ObjectDetector? _objectDetector;
   final _analyzer = CompositionAnalyzer();
 
   _CameraStatus _status = _CameraStatus.initializing;
@@ -112,7 +109,26 @@ class _CameraScreenState extends State<CameraScreen>
       return;
     }
     _listenAccelerometer();
+    _initObjectDetector();
     await _initCamera();
+  }
+
+  void _initObjectDetector() {
+    try {
+      _objectDetector = ObjectDetector(
+        options: ObjectDetectorOptions(
+          mode: DetectionMode.stream,
+          classifyObjects: false,
+          multipleObjects: true,
+        ),
+      );
+    } catch (_) {
+      // ML Kit failed to initialize (e.g. missing/incompatible native
+      // dependency on this device). Real-time composition guidance is
+      // simply skipped; the camera preview and capture flow keep working
+      // normally.
+      _objectDetector = null;
+    }
   }
 
   Future<void> _lockOrientation() async {
@@ -140,7 +156,7 @@ class _CameraScreenState extends State<CameraScreen>
       _controller?.dispose();
     } catch (_) {}
     try {
-      _objectDetector.close();
+      _objectDetector?.close();
     } catch (_) {}
     super.dispose();
   }
@@ -348,7 +364,7 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   void _onCameraImage(CameraImage image) {
-    if (_isDetecting || _isCapturing) return;
+    if (_objectDetector == null || _isDetecting || _isCapturing) return;
     final now = DateTime.now();
     if (now.difference(_lastDetectionAt) < _detectionThrottle) return;
     _isDetecting = true;
@@ -364,11 +380,12 @@ class _CameraScreenState extends State<CameraScreen>
 
   Future<void> _detectObjects(CameraImage image) async {
     final controller = _controller;
-    if (controller == null) return;
+    final detector = _objectDetector;
+    if (controller == null || detector == null) return;
     try {
       final inputImage = _inputImageFromCameraImage(image, controller);
       if (inputImage == null) return;
-      final objects = await _objectDetector.processImage(inputImage);
+      final objects = await detector.processImage(inputImage);
       if (!mounted || _screenSize == Size.zero) return;
       final guidance = _analyzer.analyze(
         detectedObjects: objects,
