@@ -40,6 +40,22 @@ const Map<DeviceOrientation, int> _orientationDegrees = {
   DeviceOrientation.landscapeRight: 270,
 };
 
+/// True on a real (non-Web) iOS device/simulator.
+///
+/// Deliberately computed via `defaultTargetPlatform` (from
+/// `package:flutter/foundation.dart`) instead of `dart:io`'s
+/// `Platform.isIOS`: importing `dart:io` directly in a file that is part of
+/// the Web build (this one is -- see the `kIsWeb` branches below) fails to
+/// compile for Web, since `dart:io` does not exist there at all.
+/// `defaultTargetPlatform` gives the exact same answer at runtime and is
+/// fully Web-safe.
+bool get _isIOS => !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
+/// True on a real (non-Web) Android device/emulator. See [_isIOS] for why
+/// `defaultTargetPlatform` is used instead of `dart:io`'s `Platform.isAndroid`.
+bool get _isAndroid =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
 /// Main camera screen: live preview, real-time composition guidance and
 /// the capture flow.
 class CameraScreen extends StatefulWidget {
@@ -114,6 +130,22 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   void _initObjectDetector() {
+    if (!_isAndroid) {
+      // `google_mlkit_object_detection` is strictly Android-only in this
+      // app. On iOS, its very first native call --
+      // `+[MLKCommonObjectDetectorOptions initialize]`, reached from
+      // `GoogleMlKitObjectDetectionPlugin.getDefaultOptions` /
+      // `createDetector(from:result:)` -- raises a fatal Objective-C
+      // `NSException` that no Dart `try`/`catch` can ever intercept,
+      // hard-crashing the whole process with `EXC_CRASH (SIGABRT)`. The
+      // only fully safe fix is to never construct an `ObjectDetector` (and
+      // therefore never call `processImage`) on iOS at all: the
+      // constructor below is simply never reached here. Real-time object
+      // detection stays Android-only; iOS gets a pure rule-based
+      // composition guide instead (see `build`).
+      _objectDetector = null;
+      return;
+    }
     try {
       _objectDetector = ObjectDetector(
         options: ObjectDetectorOptions(
@@ -123,10 +155,9 @@ class _CameraScreenState extends State<CameraScreen>
         ),
       );
     } catch (_) {
-      // ML Kit failed to initialize (e.g. missing/incompatible native
-      // dependency on this device). Real-time composition guidance is
-      // simply skipped; the camera preview and capture flow keep working
-      // normally.
+      // Defensive fallback: even on Android, never let an ML Kit
+      // initialization failure take down the whole app. The camera preview
+      // and capture flow keep working normally either way.
       _objectDetector = null;
     }
   }
@@ -328,19 +359,21 @@ class _CameraScreenState extends State<CameraScreen>
         enableAudio: false,
         // Web has no concept of raw YUV/BGRA sensor planes (and does not
         // support `startImageStream` at all, see below), so the format
-        // group simply doesn't apply there.
+        // group simply doesn't apply there. iOS always gets BGRA8888 (the
+        // only raw format `camera_avfoundation` natively streams); Android
+        // gets NV21.
         imageFormatGroup: kIsWeb
             ? ImageFormatGroup.unknown
-            : (defaultTargetPlatform == TargetPlatform.android
-                  ? ImageFormatGroup.nv21
-                  : ImageFormatGroup.bgra8888),
+            : (_isAndroid ? ImageFormatGroup.nv21 : ImageFormatGroup.bgra8888),
       );
       await controller.initialize();
-      // `camera_web` does not implement `startImageStream` (it throws
-      // `UnimplementedError`), so the real-time ML Kit composition
-      // guidance is a mobile-only feature; on Web the preview + capture
-      // flow still works perfectly fine without it.
-      if (!kIsWeb) {
+      // Real-time `google_mlkit_object_detection` frame analysis is
+      // Android-only (see `_initObjectDetector`): the image stream is only
+      // ever started here on Android, so no `CameraImage` can ever reach ML
+      // Kit on iOS. On iOS, the preview below renders immediately once
+      // `initialize()` resolves, with composition guidance computed purely
+      // from on-device geometry instead (see `build`).
+      if (_isAndroid) {
         await controller.startImageStream(_onCameraImage);
       }
       if (!mounted) return;
@@ -401,28 +434,29 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
+  /// Builds the `InputImage` ML Kit needs from a raw `CameraImage`.
+  ///
+  /// Android-only: only ever invoked from `_detectObjects`, which itself
+  /// only runs when `_isAndroid` is true and `_objectDetector` is non-null
+  /// (see `_initObjectDetector`) -- real object detection never happens on
+  /// iOS, so no iOS-specific rotation handling is needed here anymore.
   InputImage? _inputImageFromCameraImage(
     CameraImage image,
     CameraController controller,
   ) {
     final camera = controller.description;
     final sensorOrientation = camera.sensorOrientation;
-    InputImageRotation? rotation;
 
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
-      rotation = InputImageRotationValue.fromRawValue(sensorOrientation);
-    } else if (defaultTargetPlatform == TargetPlatform.android) {
-      var rotationCompensation =
-          _orientationDegrees[controller.value.deviceOrientation];
-      if (rotationCompensation == null) return null;
-      if (camera.lensDirection == CameraLensDirection.front) {
-        rotationCompensation = (sensorOrientation + rotationCompensation) % 360;
-      } else {
-        rotationCompensation =
-            (sensorOrientation - rotationCompensation + 360) % 360;
-      }
-      rotation = InputImageRotationValue.fromRawValue(rotationCompensation);
+    var rotationCompensation =
+        _orientationDegrees[controller.value.deviceOrientation];
+    if (rotationCompensation == null) return null;
+    if (camera.lensDirection == CameraLensDirection.front) {
+      rotationCompensation = (sensorOrientation + rotationCompensation) % 360;
+    } else {
+      rotationCompensation =
+          (sensorOrientation - rotationCompensation + 360) % 360;
     }
+    final rotation = InputImageRotationValue.fromRawValue(rotationCompensation);
     if (rotation == null) return null;
 
     final format = InputImageFormatValue.fromRawValue(image.format.raw);
@@ -443,6 +477,24 @@ class _CameraScreenState extends State<CameraScreen>
   @override
   Widget build(BuildContext context) {
     _screenSize = MediaQuery.sizeOf(context);
+    if (_isIOS && _status == _CameraStatus.ready) {
+      // iOS never runs real-time object detection (see
+      // `_initObjectDetector`/`_initCamera`), so its composition guidance is
+      // instead recomputed on every rebuild straight from on-device geometry:
+      // the same Rule-of-Thirds / center-symmetry target box `CompositionAnalyzer`
+      // already falls back to when no subject is detected, sized to the
+      // currently selected aspect ratio, plus the live accelerometer-driven
+      // leveler (`_tiltDegrees`) painted by `CompositionOverlay`. This path
+      // never touches `google_mlkit_object_detection`, so the native SIGABRT
+      // crash is structurally unreachable from here.
+      _guidance = _analyzer.analyze(
+        detectedObjects: const [],
+        imageSize: const Size(1, 1),
+        screenSize: _screenSize,
+        sensorOrientation: 0,
+        targetAspectRatio: _selectedAspectRatio.ratio,
+      );
+    }
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -758,11 +810,17 @@ class _CameraScreenState extends State<CameraScreen>
           SnackBar(content: Text('Gagal mengambil foto: ${e.description}')),
         );
       }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Gagal mengambil foto: $e')));
+      }
     } finally {
       if (mounted) setState(() => _isCapturing = false);
-      // See `_initCamera`: `startImageStream` is a mobile-only capability,
-      // `camera_web` does not implement it.
-      if (!kIsWeb &&
+      // See `_initCamera`: the image stream (which feeds ML Kit) is
+      // strictly Android-only; iOS and Web never start it in the first
+      // place, so there is nothing to restart for them here.
+      if (_isAndroid &&
           controller.value.isInitialized &&
           !controller.value.isStreamingImages) {
         await controller.startImageStream(_onCameraImage);
