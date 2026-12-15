@@ -1,11 +1,12 @@
 import 'dart:typed_data';
 
 import 'package:camera/camera.dart' show XFile;
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, kIsWeb;
 import 'package:gal/gal.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../utils/image_processing.dart';
+import '../utils/web_download.dart';
 
 /// Shows the captured photo auto-cropped to the chosen aesthetic framing,
 /// with optional white gallery border + warm film filter, and a save
@@ -13,13 +14,24 @@ import '../utils/image_processing.dart';
 class ResultScreen extends StatefulWidget {
   const ResultScreen({
     super.key,
-    required this.imageFile,
+    this.imageFile,
+    this.imageBytes,
     required this.cropRectFraction,
     required this.aspectRatio,
-  });
+  }) : assert(
+         imageFile != null || imageBytes != null,
+         'Provide either imageFile (Android/iOS) or imageBytes (Web).',
+       );
 
-  /// High-resolution photo straight out of `takePicture()`.
-  final XFile imageFile;
+  /// High-resolution photo straight out of `takePicture()`. Used on
+  /// Android/iOS; may be null on Web, where [imageBytes] is used instead
+  /// since there is no real camera file to read.
+  final XFile? imageFile;
+
+  /// Raw image bytes to use directly instead of reading [imageFile].
+  /// Always set on Web (see `CameraScreen._onWebShutterPressed`), since
+  /// `kIsWeb` builds never produce a real captured file.
+  final Uint8List? imageBytes;
 
   /// Aesthetic crop box suggested live by `CompositionAnalyzer`, as 0..1
   /// fractions of the upright photo. Null means "no crop, keep full frame".
@@ -47,18 +59,38 @@ class _ResultScreenState extends State<ResultScreen> {
     _loadAndProcess();
   }
 
+  /// Sanitized version of [widget.cropRectFraction]. Returns null (meaning
+  /// "no crop") if the rect is missing, non-finite (NaN/Infinity), or has a
+  /// non-positive width/height, so malformed data can never reach the
+  /// pixel-math inside `processAestheticPhoto`.
+  Rect? get _safeCropRectFraction {
+    final rect = widget.cropRectFraction;
+    if (rect == null) return null;
+    final allFinite = [
+      rect.left,
+      rect.top,
+      rect.right,
+      rect.bottom,
+    ].every((v) => v.isFinite);
+    final hasPositiveSize = rect.width > 0 && rect.height > 0;
+    if (!allFinite || !hasPositiveSize) return null;
+    return rect;
+  }
+
   Future<void> _loadAndProcess() async {
     setState(() {
       _isProcessing = true;
       _error = null;
     });
     try {
-      _rawBytes ??= await widget.imageFile.readAsBytes();
+      // On Web there is no real camera file; `imageBytes` always carries
+      // the generated photo instead (see `CameraScreen._onWebShutterPressed`).
+      _rawBytes ??= widget.imageBytes ?? await widget.imageFile!.readAsBytes();
       final processed = await compute(
         processAestheticPhoto,
         AestheticProcessingRequest(
           jpegBytes: _rawBytes!,
-          cropRectFraction: widget.cropRectFraction,
+          cropRectFraction: _safeCropRectFraction,
           addWhiteBorder: _addWhiteBorder,
           applyWarmFilter: _applyWarmFilter,
         ),
@@ -81,15 +113,23 @@ class _ResultScreenState extends State<ResultScreen> {
     final bytes = _processedBytes;
     if (bytes == null || _isSaving) return;
     setState(() => _isSaving = true);
+    final fileName = 'aesthetic_cam_${DateTime.now().millisecondsSinceEpoch}';
     try {
-      await Gal.putImageBytes(
-        bytes,
-        name: 'aesthetic_cam_${DateTime.now().millisecondsSinceEpoch}',
-      );
+      if (kIsWeb) {
+        // The browser sandbox has no OS photo gallery to write into, so
+        // saving on Web means triggering a normal file download instead.
+        downloadBytesAsFile(bytes, '$fileName.jpg');
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Foto berhasil diunduh ✨')),
+        );
+        return;
+      }
+      await Gal.putImageBytes(bytes, name: fileName);
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Foto tersimpan di galeri ✨')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Foto tersimpan di galeri ✨')),
+      );
     } on GalException catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

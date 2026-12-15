@@ -1,8 +1,9 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart'
+    show compute, defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_object_detection/google_mlkit_object_detection.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +11,7 @@ import 'package:sensors_plus/sensors_plus.dart';
 
 import '../models/composition_guidance.dart';
 import '../services/composition_analyzer.dart';
+import '../utils/web_photo_generator.dart';
 import '../widgets/composition_overlay.dart';
 import 'result_screen.dart';
 
@@ -78,6 +80,14 @@ class _CameraScreenState extends State<CameraScreen>
 
   bool _isCapturing = false;
 
+  // Web-only simulated viewfinder state (see `_startWebSimulation`):
+  // `camera_web` cannot reliably access the browser camera and
+  // `sensors_plus` has no Web sensor backend, so Web gets a fully
+  // simulated, still interactive, composition-assist experience instead.
+  Timer? _webSimTimer;
+  double _webSimAngle = 0;
+  Offset? _webTapCenter;
+
   @override
   void initState() {
     super.initState();
@@ -93,6 +103,14 @@ class _CameraScreenState extends State<CameraScreen>
 
   Future<void> _bootstrap() async {
     await _lockOrientation();
+    if (kIsWeb) {
+      // Browsers expose neither a usable `CameraController.initialize()`
+      // target nor `accelerometerEventStream()` data in a way this app can
+      // rely on, so Web skips both entirely and drives a fully simulated,
+      // still interactive, viewfinder instead.
+      _startWebSimulation();
+      return;
+    }
     _listenAccelerometer();
     await _initCamera();
   }
@@ -114,6 +132,7 @@ class _CameraScreenState extends State<CameraScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _webSimTimer?.cancel();
     try {
       _accelSubscription?.cancel();
     } catch (_) {}
@@ -148,28 +167,132 @@ class _CameraScreenState extends State<CameraScreen>
   void _listenAccelerometer() {
     try {
       _accelSubscription =
-          accelerometerEventStream(
-            samplingPeriod: SensorInterval.uiInterval,
-          ).listen(
-            (event) {
-              // Approximate roll angle while the phone is held upright
-              // (portrait) with its back camera pointed at the subject.
-              // 0° == perfectly level.
-              final angle = math.atan2(event.x, -event.y) * 180 / math.pi;
-              if (mounted) setState(() => _tiltDegrees = angle);
-            },
-            onError: (Object error, StackTrace stackTrace) {
-              // The horizon leveler becomes unavailable (e.g. missing iOS
-              // NSMotionUsageDescription, no accelerometer hardware), but
-              // the rest of the camera experience keeps working normally.
-              if (mounted) setState(() => _tiltDegrees = 0);
-            },
-            cancelOnError: false,
-          );
+          accelerometerEventStream(samplingPeriod: SensorInterval.uiInterval)
+              .listen(
+                (event) {
+                  // Approximate roll angle while the phone is held upright
+                  // (portrait) with its back camera pointed at the subject.
+                  // 0° == perfectly level.
+                  final angle = math.atan2(event.x, -event.y) * 180 / math.pi;
+                  if (mounted) setState(() => _tiltDegrees = angle);
+                },
+                onError: (Object error, StackTrace stackTrace) {
+                  // The horizon leveler becomes unavailable (e.g. missing iOS
+                  // NSMotionUsageDescription, no accelerometer hardware), but
+                  // the rest of the camera experience keeps working normally.
+                  if (mounted) setState(() => _tiltDegrees = 0);
+                },
+                cancelOnError: false,
+              );
     } catch (_) {
       // Never let a sensor-initialization failure take down the whole app.
       _tiltDegrees = 0;
     }
+  }
+
+  /// Starts the Web-only simulated viewfinder: no `CameraController` and no
+  /// accelerometer stream are ever touched here. An animated "detected
+  /// object" orbits around the last tapped point (or screen center by
+  /// default), driving the exact same `CompositionOverlay` (thirds grid,
+  /// object box, direction arrow, horizon leveler) used on mobile.
+  void _startWebSimulation() {
+    if (!mounted) return;
+    setState(() => _status = _CameraStatus.ready);
+    _updateWebGuidance();
+    _webSimTimer?.cancel();
+    _webSimTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      _webSimAngle += 0.05;
+      if (_webSimAngle > math.pi * 2) _webSimAngle -= math.pi * 2;
+      _updateWebGuidance();
+    });
+  }
+
+  /// Recomputes [_guidance] for the simulated Web viewfinder: an animated
+  /// subject box orbiting the current anchor point, aligned against the
+  /// nearest Rule-of-Thirds intersection exactly like `CompositionAnalyzer`
+  /// does for real camera frames.
+  void _updateWebGuidance() {
+    if (!mounted) return;
+    final screenSize = _screenSize == Size.zero
+        ? const Size(390, 844)
+        : _screenSize;
+    final anchor =
+        _webTapCenter ?? Offset(screenSize.width / 2, screenSize.height * 0.42);
+    final orbitRadius = math.min(screenSize.width, screenSize.height) * 0.05;
+    final objectCenter =
+        anchor +
+        Offset(
+          math.cos(_webSimAngle) * orbitRadius,
+          math.sin(_webSimAngle) * orbitRadius * 0.6,
+        );
+    final boxWidth = screenSize.width * 0.34;
+    final boxHeight = boxWidth * 1.25;
+    final objectRect = Rect.fromCenter(
+      center: objectCenter,
+      width: boxWidth,
+      height: boxHeight,
+    );
+
+    final idealCenter = _nearestThirdsPoint(objectCenter, screenSize);
+    final tolerancePx = math.min(screenSize.width, screenSize.height) * 0.06;
+    final dx = idealCenter.dx - objectCenter.dx;
+    final dy = idealCenter.dy - objectCenter.dy;
+    final horizontalDirection = dx.abs() <= tolerancePx
+        ? GuidanceDirection.none
+        : (dx > 0 ? GuidanceDirection.right : GuidanceDirection.left);
+    final verticalDirection = dy.abs() <= tolerancePx
+        ? GuidanceDirection.none
+        : (dy > 0 ? GuidanceDirection.down : GuidanceDirection.up);
+    final isAligned =
+        horizontalDirection == GuidanceDirection.none &&
+        verticalDirection == GuidanceDirection.none;
+
+    setState(() {
+      _guidance = CompositionGuidance(
+        hasSubject: true,
+        isAligned: isAligned,
+        horizontalDirection: horizontalDirection,
+        verticalDirection: verticalDirection,
+        distanceHint: DistanceHint.none,
+        message: isAligned
+            ? 'Perfect Frame! Tekan Jepret'
+            : 'Mode Simulasi Web · Ketuk layar untuk geser objek',
+        objectRect: objectRect,
+        targetRect: Rect.fromCenter(
+          center: idealCenter,
+          width: boxWidth,
+          height: boxHeight,
+        ),
+      );
+    });
+  }
+
+  /// The 4 Rule-of-Thirds intersection points closest to [point], matching
+  /// the real `CompositionAnalyzer._nearestThirdsIntersection` logic.
+  Offset _nearestThirdsPoint(Offset point, Size screenSize) {
+    final candidates = [
+      Offset(screenSize.width / 3, screenSize.height / 3),
+      Offset(screenSize.width * 2 / 3, screenSize.height / 3),
+      Offset(screenSize.width / 3, screenSize.height * 2 / 3),
+      Offset(screenSize.width * 2 / 3, screenSize.height * 2 / 3),
+    ];
+    candidates.sort(
+      (a, b) =>
+          (a - point).distanceSquared.compareTo((b - point).distanceSquared),
+    );
+    return candidates.first;
+  }
+
+  /// Lets the user "click" (tap) the simulated Web viewfinder to move the
+  /// animated detection box, and drags the virtual waterpass via the slider
+  /// rendered in [_buildWebTiltSlider].
+  void _onWebViewfinderTap(TapUpDetails details) {
+    _webTapCenter = details.localPosition;
+    _updateWebGuidance();
+  }
+
+  void _onWebTiltChanged(double value) {
+    setState(() => _tiltDegrees = value);
   }
 
   Future<void> _initCamera() async {
@@ -187,12 +310,23 @@ class _CameraScreenState extends State<CameraScreen>
         backCamera,
         ResolutionPreset.high,
         enableAudio: false,
-        imageFormatGroup: Platform.isAndroid
-            ? ImageFormatGroup.nv21
-            : ImageFormatGroup.bgra8888,
+        // Web has no concept of raw YUV/BGRA sensor planes (and does not
+        // support `startImageStream` at all, see below), so the format
+        // group simply doesn't apply there.
+        imageFormatGroup: kIsWeb
+            ? ImageFormatGroup.unknown
+            : (defaultTargetPlatform == TargetPlatform.android
+                  ? ImageFormatGroup.nv21
+                  : ImageFormatGroup.bgra8888),
       );
       await controller.initialize();
-      await controller.startImageStream(_onCameraImage);
+      // `camera_web` does not implement `startImageStream` (it throws
+      // `UnimplementedError`), so the real-time ML Kit composition
+      // guidance is a mobile-only feature; on Web the preview + capture
+      // flow still works perfectly fine without it.
+      if (!kIsWeb) {
+        await controller.startImageStream(_onCameraImage);
+      }
       if (!mounted) return;
       setState(() {
         _controller = controller;
@@ -258,15 +392,14 @@ class _CameraScreenState extends State<CameraScreen>
     final sensorOrientation = camera.sensorOrientation;
     InputImageRotation? rotation;
 
-    if (Platform.isIOS) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
       rotation = InputImageRotationValue.fromRawValue(sensorOrientation);
-    } else if (Platform.isAndroid) {
+    } else if (defaultTargetPlatform == TargetPlatform.android) {
       var rotationCompensation =
           _orientationDegrees[controller.value.deviceOrientation];
       if (rotationCompensation == null) return null;
       if (camera.lensDirection == CameraLensDirection.front) {
-        rotationCompensation =
-            (sensorOrientation + rotationCompensation) % 360;
+        rotationCompensation = (sensorOrientation + rotationCompensation) % 360;
       } else {
         rotationCompensation =
             (sensorOrientation - rotationCompensation + 360) % 360;
@@ -307,6 +440,10 @@ class _CameraScreenState extends State<CameraScreen>
                 const SizedBox(height: 12),
                 _buildStatusPill(),
                 const Spacer(),
+                if (kIsWeb) ...[
+                  _buildWebTiltSlider(),
+                  const SizedBox(height: 12),
+                ],
                 _buildAspectRatioSelector(),
                 const SizedBox(height: 18),
                 _buildShutterRow(),
@@ -320,6 +457,9 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   Widget _buildPreview() {
+    if (kIsWeb) {
+      return _buildWebViewfinder();
+    }
     final controller = _controller;
     if (_status == _CameraStatus.error) {
       return _buildErrorState();
@@ -336,6 +476,121 @@ class _CameraScreenState extends State<CameraScreen>
         width: previewSize.height,
         height: previewSize.width,
         child: CameraPreview(controller),
+      ),
+    );
+  }
+
+  /// Bright, aesthetic stand-in for the live camera preview on Web: a warm
+  /// gradient "golden hour" backdrop with a silhouette that tracks the
+  /// simulated detection box animated by [_updateWebGuidance], plus a tap
+  /// handler so the user can "click" to move the subject around.
+  Widget _buildWebViewfinder() {
+    final size = _screenSize == Size.zero ? const Size(390, 844) : _screenSize;
+    final objectCenter =
+        _guidance.objectRect?.center ??
+        Offset(size.width / 2, size.height * 0.42);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapUp: _onWebViewfinderTap,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color(0xFFFFD08A),
+                  Color(0xFFFF8A65),
+                  Color(0xFF6A3FBF),
+                ],
+              ),
+            ),
+          ),
+          const IgnorePointer(
+            child: Center(
+              child: Opacity(
+                opacity: 0.16,
+                child: Icon(
+                  Icons.landscape_rounded,
+                  size: 260,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+          ),
+          AnimatedPositioned(
+            duration: const Duration(milliseconds: 50),
+            left: objectCenter.dx - 70,
+            top: objectCenter.dy - 95,
+            child: const IgnorePointer(
+              child: Icon(
+                Icons.person_pin_circle_rounded,
+                size: 140,
+                color: Colors.white,
+                shadows: [Shadow(color: Colors.black38, blurRadius: 14)],
+              ),
+            ),
+          ),
+          Positioned(
+            right: 16,
+            top: 16,
+            child: IgnorePointer(
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: const Text(
+                  'Mode Simulasi Web',
+                  style: TextStyle(
+                    color: Colors.white70,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Virtual waterpass control for Web: drags `_tiltDegrees` directly since
+  /// there is no accelerometer stream to drive the horizon leveler with.
+  Widget _buildWebTiltSlider() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 24),
+      child: Row(
+        children: [
+          const Icon(Icons.vibration_rounded, color: Colors.white70, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                activeTrackColor: const Color(0xFFB8FF5C),
+                thumbColor: const Color(0xFFB8FF5C),
+              ),
+              child: Slider(
+                value: _tiltDegrees.clamp(-15, 15),
+                min: -15,
+                max: 15,
+                onChanged: _onWebTiltChanged,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          const Text(
+            'Waterpass',
+            style: TextStyle(color: Colors.white70, fontSize: 11),
+          ),
+        ],
       ),
     );
   }
@@ -454,10 +709,12 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   Future<void> _onShutterPressed() async {
+    if (kIsWeb) {
+      await _onWebShutterPressed();
+      return;
+    }
     final controller = _controller;
-    if (controller == null ||
-        !controller.value.isInitialized ||
-        _isCapturing) {
+    if (controller == null || !controller.value.isInitialized || _isCapturing) {
       return;
     }
     setState(() => _isCapturing = true);
@@ -486,10 +743,44 @@ class _CameraScreenState extends State<CameraScreen>
       }
     } finally {
       if (mounted) setState(() => _isCapturing = false);
-      if (controller.value.isInitialized &&
+      // See `_initCamera`: `startImageStream` is a mobile-only capability,
+      // `camera_web` does not implement it.
+      if (!kIsWeb &&
+          controller.value.isInitialized &&
           !controller.value.isStreamingImages) {
         await controller.startImageStream(_onCameraImage);
       }
+    }
+  }
+
+  /// Web's shutter action: since there is no real sensor to capture from,
+  /// a full-color aesthetic JPEG is generated on a background isolate
+  /// (via `compute`) and handed to [ResultScreen] as raw bytes instead of
+  /// an `XFile`.
+  Future<void> _onWebShutterPressed() async {
+    if (_isCapturing) return;
+    setState(() => _isCapturing = true);
+    try {
+      final bytes = await compute(
+        generateWebSimulatedPhoto,
+        WebSimulatedPhotoRequest(
+          aspectRatio: _selectedAspectRatio.ratio,
+          isAligned: _guidance.isAligned,
+          tiltDegrees: _tiltDegrees,
+        ),
+      );
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ResultScreen(
+            imageBytes: bytes,
+            cropRectFraction: null,
+            aspectRatio: _selectedAspectRatio.ratio,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isCapturing = false);
     }
   }
 }
@@ -514,13 +805,9 @@ class _AspectRatioChip extends StatelessWidget {
         duration: const Duration(milliseconds: 180),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         decoration: BoxDecoration(
-          color: selected
-              ? Colors.white
-              : Colors.black.withValues(alpha: 0.45),
+          color: selected ? Colors.white : Colors.black.withValues(alpha: 0.45),
           borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: selected ? Colors.white : Colors.white30,
-          ),
+          border: Border.all(color: selected ? Colors.white : Colors.white30),
         ),
         child: Text(
           option.label,
