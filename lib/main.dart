@@ -61,7 +61,7 @@ class AestheticCamApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Aesthetic Cam',
+      title: 'PIC',
       debugShowCheckedModeBanner: false,
       themeMode: ThemeMode.dark,
       darkTheme: _buildDarkTheme(),
@@ -104,17 +104,14 @@ ThemeData _buildDarkTheme() {
         backgroundColor: accent,
         foregroundColor: Colors.black,
         padding: const EdgeInsets.symmetric(vertical: 14),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         textStyle: const TextStyle(fontWeight: FontWeight.w600),
       ),
     ),
     switchTheme: SwitchThemeData(
       thumbColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.selected)
-            ? accent
-            : Colors.white70,
+        (states) =>
+            states.contains(WidgetState.selected) ? accent : Colors.white70,
       ),
     ),
   );
