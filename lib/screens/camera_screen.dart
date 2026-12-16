@@ -40,6 +40,22 @@ const Map<DeviceOrientation, int> _orientationDegrees = {
   DeviceOrientation.landscapeRight: 270,
 };
 
+/// Fixed manual zoom presets always offered to the user as an override on
+/// top of auto-zoom, each clamped to the active camera's own supported
+/// zoom range before being applied.
+const List<(double level, String label)> _zoomPresets = [
+  (0.5, '.5x'),
+  (1.0, '1x'),
+  (2.0, '2x'),
+];
+
+/// Native Apple Vision saliency channel (see `ios/Runner/AppDelegate.swift`).
+/// Streams throttled camera frames into `VNGenerateAttentionBasedSaliencyImageRequest`
+/// / `VNGenerateObjectnessBasedSaliencyImageRequest` and gets back the most
+/// aesthetically prominent region, in normalized (0..1, top-left origin)
+/// coordinates. iOS-only; never touched on Android/Web.
+const MethodChannel _visionChannel = MethodChannel('com.pic.vision/saliency');
+
 /// True on a real (non-Web) iOS device/simulator.
 ///
 /// Deliberately computed via `defaultTargetPlatform` (from
@@ -81,6 +97,25 @@ class _CameraScreenState extends State<CameraScreen>
   bool _isDetecting = false;
   DateTime _lastDetectionAt = DateTime.fromMillisecondsSinceEpoch(0);
   static const _detectionThrottle = Duration(milliseconds: 280);
+
+  // iOS-only native Apple Vision saliency analysis (see `_onCameraImage` ->
+  // `_analyzeFrameWithVision`). Throttled independently from the
+  // Android/ML Kit path above since the two never run on the same platform.
+  bool _isAnalyzingVision = false;
+  DateTime _lastVisionAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const _visionThrottle = Duration(milliseconds: 450);
+
+  // Smart auto-zoom (iOS only, driven by the Vision saliency box) plus the
+  // always-available manual zoom presets (all platforms, see `_zoomPresets`).
+  double _deviceMinZoom = 1;
+  double _deviceMaxZoom = 1;
+  double _autoZoomCap = 1;
+  double _currentZoomLevel = 1;
+  DateTime _manualZoomUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  static const _autoZoomMaxLevel = 2.5;
+  static const _autoZoomSubjectThreshold = 0.28;
+  static const _autoZoomStep = 0.12;
+  static const _manualZoomOverrideDuration = Duration(seconds: 4);
 
   Size _screenSize = Size.zero;
   AspectRatioOption _selectedAspectRatio = _aspectRatioOptions.first;
@@ -141,8 +176,10 @@ class _CameraScreenState extends State<CameraScreen>
       // only fully safe fix is to never construct an `ObjectDetector` (and
       // therefore never call `processImage`) on iOS at all: the
       // constructor below is simply never reached here. Real-time object
-      // detection stays Android-only; iOS gets a pure rule-based
-      // composition guide instead (see `build`).
+      // detection stays Android-only; iOS instead gets native, on-device
+      // Apple Vision saliency detection via the `com.pic.vision/saliency`
+      // method channel (see `_analyzeFrameWithVision` and
+      // `ios/Runner/AppDelegate.swift`).
       _objectDetector = null;
       return;
     }
@@ -302,7 +339,7 @@ class _CameraScreenState extends State<CameraScreen>
         verticalDirection: verticalDirection,
         distanceHint: DistanceHint.none,
         message: isAligned
-            ? 'Perfect Frame! Tekan Jepret'
+            ? 'Komposisi Estetik Pas! Jepret'
             : 'Mode Simulasi Web · Ketuk layar untuk geser objek',
         objectRect: objectRect,
         targetRect: Rect.fromCenter(
@@ -359,21 +396,41 @@ class _CameraScreenState extends State<CameraScreen>
         enableAudio: false,
         // Web has no concept of raw YUV/BGRA sensor planes (and does not
         // support `startImageStream` at all, see below), so the format
-        // group simply doesn't apply there. iOS always gets BGRA8888 (the
-        // only raw format `camera_avfoundation` natively streams); Android
-        // gets NV21.
+        // group simply doesn't apply there. Android gets NV21.
+        //
+        // iOS must NEVER be forced into BGRA8888: on several physical
+        // devices (confirmed on iPhone XS/iOS 18) sharing a 32-bit-BGRA
+        // video data output alongside the still-photo `AVCapturePhotoOutput`
+        // starves/corrupts the photo capture buffer, producing solid-black
+        // `takePicture()` results with high-contrast white speckles. YUV420
+        // (bi-planar 4:2:0) is the lightweight, native format both
+        // `camera_avfoundation`'s own video pipeline and Apple's Vision
+        // framework expect, and is also exactly what feeds the native Apple
+        // Vision saliency channel below -- so it is used on iOS instead.
         imageFormatGroup: kIsWeb
             ? ImageFormatGroup.unknown
-            : (_isAndroid ? ImageFormatGroup.nv21 : ImageFormatGroup.bgra8888),
+            : (_isAndroid ? ImageFormatGroup.nv21 : ImageFormatGroup.yuv420),
       );
       await controller.initialize();
-      // Real-time `google_mlkit_object_detection` frame analysis is
-      // Android-only (see `_initObjectDetector`): the image stream is only
-      // ever started here on Android, so no `CameraImage` can ever reach ML
-      // Kit on iOS. On iOS, the preview below renders immediately once
-      // `initialize()` resolves, with composition guidance computed purely
-      // from on-device geometry instead (see `build`).
-      if (_isAndroid) {
+      try {
+        _deviceMinZoom = await controller.getMinZoomLevel();
+        _deviceMaxZoom = await controller.getMaxZoomLevel();
+        _autoZoomCap = math.min(_deviceMaxZoom, _autoZoomMaxLevel);
+        _currentZoomLevel = _deviceMinZoom;
+      } catch (_) {
+        // Zoom introspection is best-effort: if the platform can't report
+        // zoom levels, auto/manual zoom calls below simply become no-ops
+        // instead of ever crashing camera startup.
+      }
+      // The live image stream now feeds two different, mutually-exclusive
+      // on-device analyzers depending on platform: Android keeps using
+      // `google_mlkit_object_detection` (see `_onCameraImage` ->
+      // `_detectObjects`), while iOS streams frames into the native Apple
+      // Vision saliency method channel instead (see `_onCameraImage` ->
+      // `_analyzeFrameWithVision`). Both are throttled independently and
+      // both stop/restart cleanly around `takePicture()` (see
+      // `_onShutterPressed`).
+      if (_isAndroid || _isIOS) {
         await controller.startImageStream(_onCameraImage);
       }
       if (!mounted) return;
@@ -396,19 +453,37 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
+  /// Routes each live preview frame to the right platform-specific
+  /// analyzer. Android and iOS are mutually exclusive here (each has its
+  /// own throttle/in-flight flag) and neither ever runs on Web, which never
+  /// starts an image stream in the first place.
   void _onCameraImage(CameraImage image) {
-    if (_objectDetector == null || _isDetecting || _isCapturing) return;
-    final now = DateTime.now();
-    if (now.difference(_lastDetectionAt) < _detectionThrottle) return;
-    _isDetecting = true;
-    _lastDetectionAt = now;
-    // `.catchError` is a deliberate extra safety net on top of the
-    // try-catch inside `_detectObjects`: it guarantees that *no* error
-    // from this per-frame pipeline (conversion, native ML Kit call, or
-    // analysis) can ever surface as an unhandled Future rejection.
-    _detectObjects(image)
-        .catchError((_) {})
-        .whenComplete(() => _isDetecting = false);
+    if (_isCapturing) return;
+    if (_isAndroid) {
+      if (_objectDetector == null || _isDetecting) return;
+      final now = DateTime.now();
+      if (now.difference(_lastDetectionAt) < _detectionThrottle) return;
+      _isDetecting = true;
+      _lastDetectionAt = now;
+      // `.catchError` is a deliberate extra safety net on top of the
+      // try-catch inside `_detectObjects`: it guarantees that *no* error
+      // from this per-frame pipeline (conversion, native ML Kit call, or
+      // analysis) can ever surface as an unhandled Future rejection.
+      _detectObjects(image)
+          .catchError((_) {})
+          .whenComplete(() => _isDetecting = false);
+    } else if (_isIOS) {
+      if (_isAnalyzingVision) return;
+      final now = DateTime.now();
+      if (now.difference(_lastVisionAt) < _visionThrottle) return;
+      _isAnalyzingVision = true;
+      _lastVisionAt = now;
+      // Same extra safety net as the Android path above, but guarding the
+      // native Apple Vision method channel call instead of ML Kit.
+      _analyzeFrameWithVision(image)
+          .catchError((_) {})
+          .whenComplete(() => _isAnalyzingVision = false);
+    }
   }
 
   Future<void> _detectObjects(CameraImage image) async {
@@ -421,7 +496,7 @@ class _CameraScreenState extends State<CameraScreen>
       final objects = await detector.processImage(inputImage);
       if (!mounted || _screenSize == Size.zero) return;
       final guidance = _analyzer.analyze(
-        detectedObjects: objects,
+        boundingBoxes: objects.map((o) => o.boundingBox).toList(),
         imageSize: Size(image.width.toDouble(), image.height.toDouble()),
         screenSize: _screenSize,
         sensorOrientation: controller.description.sensorOrientation,
@@ -474,25 +549,171 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
+  /// Sends a throttled `yuv420` camera frame to the native Apple Vision
+  /// saliency method channel (`com.pic.vision/saliency`, implemented in
+  /// `ios/Runner/AppDelegate.swift` with `VNGenerateAttentionBasedSaliencyImageRequest`
+  /// / `VNGenerateObjectnessBasedSaliencyImageRequest`) and turns the
+  /// response into the exact same [CompositionGuidance] shape the
+  /// Android/ML Kit path produces, so both platforms share one
+  /// `CompositionAnalyzer` and one `CompositionOverlay`.
+  ///
+  /// iOS-only: only ever invoked from `_onCameraImage` when `_isIOS` is
+  /// true. Never calls `google_mlkit_object_detection` in any way.
+  Future<void> _analyzeFrameWithVision(CameraImage image) async {
+    final controller = _controller;
+    if (controller == null) return;
+    // `ImageFormatGroup.yuv420` on iOS is always bi-planar: plane 0 is full
+    // resolution luma (Y), plane 1 is half-resolution interleaved chroma
+    // (CbCr). See `_initCamera`'s `imageFormatGroup` choice.
+    if (image.planes.length < 2) return;
+    final yPlane = image.planes[0];
+    final uvPlane = image.planes[1];
+
+    try {
+      final response = await _visionChannel.invokeMapMethod<String, dynamic>(
+        'analyzeFrame',
+        {
+          'width': image.width,
+          'height': image.height,
+          'yBytes': yPlane.bytes,
+          'yBytesPerRow': yPlane.bytesPerRow,
+          'uvBytes': uvPlane.bytes,
+          'uvBytesPerRow': uvPlane.bytesPerRow,
+        },
+      );
+      if (!mounted || _screenSize == Size.zero || response == null) return;
+
+      final hasSubject = response['hasSubject'] == true;
+      var boundingBoxes = const <Rect>[];
+      var widthFraction = 0.0;
+      var heightFraction = 0.0;
+
+      if (hasSubject) {
+        final nx = (response['x'] as num?)?.toDouble();
+        final ny = (response['y'] as num?)?.toDouble();
+        final nw = (response['width'] as num?)?.toDouble();
+        final nh = (response['height'] as num?)?.toDouble();
+        if (nx != null &&
+            ny != null &&
+            nw != null &&
+            nh != null &&
+            nw.isFinite &&
+            nh.isFinite &&
+            nw > 0 &&
+            nh > 0) {
+          widthFraction = nw;
+          heightFraction = nh;
+          // Vision's normalized (0..1, already top-left-origin -- converted
+          // natively) box is relative to the exact same raw sensor frame
+          // Dart already knows the pixel size of, so it maps back into raw
+          // sensor-pixel space exactly like ML Kit's `boundingBox` does,
+          // letting `CompositionAnalyzer` treat both platforms identically.
+          boundingBoxes = [
+            Rect.fromLTWH(
+              nx * image.width,
+              ny * image.height,
+              nw * image.width,
+              nh * image.height,
+            ),
+          ];
+        }
+      }
+
+      final guidance = _analyzer.analyze(
+        boundingBoxes: boundingBoxes,
+        imageSize: Size(image.width.toDouble(), image.height.toDouble()),
+        screenSize: _screenSize,
+        sensorOrientation: controller.description.sensorOrientation,
+        targetAspectRatio: _selectedAspectRatio.ratio,
+      );
+      if (mounted) setState(() => _guidance = guidance);
+
+      if (hasSubject) {
+        await _maybeAutoZoom(widthFraction, heightFraction);
+      }
+    } on MissingPluginException {
+      // No native handler registered (e.g. a non-iOS/test target that
+      // somehow reached this iOS-only path) -- ignore, next frame retries.
+    } on PlatformException {
+      // Native Vision analysis failed for this single frame; the camera
+      // stream keeps going and will simply try again on the next frame.
+    }
+  }
+
+  /// Smoothly, incrementally raises camera zoom when the Vision-detected
+  /// subject is smaller than [_autoZoomSubjectThreshold] of the frame in
+  /// either dimension, capped at [_autoZoomCap] (device max, hard-limited to
+  /// [_autoZoomMaxLevel] so the image always stays reasonably sharp).
+  /// Backs off automatically whenever the user has recently overridden zoom
+  /// manually (see [_onManualZoomSelected]).
+  Future<void> _maybeAutoZoom(
+    double widthFraction,
+    double heightFraction,
+  ) async {
+    final controller = _controller;
+    if (controller == null || !_isIOS) return;
+    if (DateTime.now().isBefore(_manualZoomUntil)) return;
+    if (_autoZoomCap <= _deviceMinZoom) return;
+    if (widthFraction >= _autoZoomSubjectThreshold &&
+        heightFraction >= _autoZoomSubjectThreshold) {
+      return;
+    }
+    final target = (_currentZoomLevel + _autoZoomStep).clamp(
+      _deviceMinZoom,
+      _autoZoomCap,
+    );
+    if ((target - _currentZoomLevel).abs() < 0.01) return;
+    try {
+      await controller.setZoomLevel(target);
+      _currentZoomLevel = target;
+      if (mounted) setState(() {});
+    } catch (_) {
+      // Zoom can legitimately fail mid-capture/teardown; just skip this step.
+    }
+  }
+
+  /// Manual `.5x` / `1x` / `2x` zoom override (see [_zoomPresets]), always
+  /// available regardless of platform. Temporarily suspends auto-zoom for
+  /// [_manualZoomOverrideDuration] so it doesn't immediately fight the
+  /// user's explicit choice.
+  Future<void> _onManualZoomSelected(double level) async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final clamped = level.clamp(_deviceMinZoom, _deviceMaxZoom);
+    _manualZoomUntil = DateTime.now().add(_manualZoomOverrideDuration);
+    try {
+      await controller.setZoomLevel(clamped);
+      _currentZoomLevel = clamped;
+      if (mounted) setState(() {});
+    } catch (_) {
+      // Non-fatal: the requested zoom level may be unsupported on this
+      // exact device/lens combination.
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     _screenSize = MediaQuery.sizeOf(context);
-    if (_isIOS && _status == _CameraStatus.ready) {
-      // iOS never runs real-time object detection (see
-      // `_initObjectDetector`/`_initCamera`), so its composition guidance is
-      // instead recomputed on every rebuild straight from on-device geometry:
-      // the same Rule-of-Thirds / center-symmetry target box `CompositionAnalyzer`
-      // already falls back to when no subject is detected, sized to the
-      // currently selected aspect ratio, plus the live accelerometer-driven
-      // leveler (`_tiltDegrees`) painted by `CompositionOverlay`. This path
-      // never touches `google_mlkit_object_detection`, so the native SIGABRT
-      // crash is structurally unreachable from here.
-      _guidance = _analyzer.analyze(
-        detectedObjects: const [],
-        imageSize: const Size(1, 1),
-        screenSize: _screenSize,
-        sensorOrientation: 0,
-        targetAspectRatio: _selectedAspectRatio.ratio,
+    // Seeds a non-zero, aspect-ratio-sized default target box before the
+    // very first real detection frame (ML Kit on Android, Apple Vision on
+    // iOS) arrives, so the overlay never flashes a degenerate `Rect.zero`
+    // target. Runs at most once per aspect-ratio change: as soon as a real
+    // frame is analyzed, `_guidance.targetRect` becomes non-zero and this
+    // branch is skipped, so it never clobbers live detection results.
+    if (!kIsWeb &&
+        _status == _CameraStatus.ready &&
+        _guidance.targetRect == Rect.zero &&
+        _screenSize != Size.zero) {
+      _guidance = CompositionGuidance.noSubject(
+        targetRect: _analyzer
+            .analyze(
+              boundingBoxes: const [],
+              imageSize: const Size(1, 1),
+              screenSize: _screenSize,
+              sensorOrientation: 0,
+              targetAspectRatio: _selectedAspectRatio.ratio,
+            )
+            .targetRect,
       );
     }
     return Scaffold(
@@ -512,6 +733,12 @@ class _CameraScreenState extends State<CameraScreen>
                 if (kIsWeb) ...[
                   _buildWebTiltSlider(),
                   const SizedBox(height: 12),
+                ],
+                if (!kIsWeb &&
+                    _status == _CameraStatus.ready &&
+                    _deviceMaxZoom > _deviceMinZoom) ...[
+                  _buildZoomSelector(),
+                  const SizedBox(height: 10),
                 ],
                 _buildAspectRatioSelector(),
                 const SizedBox(height: 18),
@@ -720,9 +947,15 @@ class _CameraScreenState extends State<CameraScreen>
 
   String _composePillMessage(bool isLevel) {
     if (_status != _CameraStatus.ready) return 'Menyiapkan kamera...';
-    if (_guidance.isAligned && isLevel) return 'Perfect Frame! Tekan Jepret';
+    if (_guidance.isAligned && isLevel) return 'Komposisi Estetik Pas! Jepret';
     final parts = <String>[];
-    if (!_guidance.isAligned) parts.add(_guidance.message);
+    if (!_guidance.isAligned) {
+      if (_isIOS && _guidance.distanceHint == DistanceHint.moveCloser) {
+        parts.add('Mendekat / Auto-zoom...');
+      } else {
+        parts.add(_guidance.message);
+      }
+    }
     if (!isLevel) parts.add('Luruskan HP');
     return parts.join(' & ');
   }
@@ -736,6 +969,24 @@ class _CameraScreenState extends State<CameraScreen>
             option: option,
             selected: option.label == _selectedAspectRatio.label,
             onTap: () => _onAspectRatioSelected(option),
+          ),
+          const SizedBox(width: 10),
+        ],
+      ],
+    );
+  }
+
+  /// Manual zoom override chips (`.5x` / `1x` / `2x`). Tapping one pauses
+  /// smart auto-zoom for a few seconds so the user's explicit choice sticks.
+  Widget _buildZoomSelector() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        for (final preset in _zoomPresets) ...[
+          _ZoomChip(
+            label: preset.$2,
+            selected: (_currentZoomLevel - preset.$1).abs() < 0.05,
+            onTap: () => _onManualZoomSelected(preset.$1),
           ),
           const SizedBox(width: 10),
         ],
@@ -820,7 +1071,7 @@ class _CameraScreenState extends State<CameraScreen>
       // See `_initCamera`: the image stream (which feeds ML Kit) is
       // strictly Android-only; iOS and Web never start it in the first
       // place, so there is nothing to restart for them here.
-      if (_isAndroid &&
+      if ((_isAndroid || _isIOS) &&
           controller.value.isInitialized &&
           !controller.value.isStreamingImages) {
         await controller.startImageStream(_onCameraImage);
@@ -886,6 +1137,43 @@ class _AspectRatioChip extends StatelessWidget {
         ),
         child: Text(
           option.label,
+          style: TextStyle(
+            color: selected ? Colors.black : Colors.white70,
+            fontWeight: FontWeight.w600,
+            fontSize: 12,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Small pill button used to pick a manual zoom override level.
+class _ZoomChip extends StatelessWidget {
+  const _ZoomChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected ? Colors.white : Colors.black.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: selected ? Colors.white : Colors.white30),
+        ),
+        child: Text(
+          label,
           style: TextStyle(
             color: selected ? Colors.black : Colors.white70,
             fontWeight: FontWeight.w600,

@@ -5,9 +5,10 @@ import 'package:material_ui/material_ui.dart';
 import '../models/composition_guidance.dart';
 
 /// Paints the live composition-assist UI on top of the camera preview:
-/// a Rule-of-Thirds grid with 4 focus points, the current detection box,
-/// a ghost "target frame" that glows green/gold once aligned, a horizon
-/// leveler driven by accelerometer data, and a dynamic direction arrow.
+/// a Rule-of-Thirds grid with 4 focus points, the current detection box, a
+/// rounded, softly glowing "Framed-style" gold target frame that turns solid
+/// green once aligned, a horizon leveler driven by accelerometer data, and a
+/// dashed direction guide (with a "+" mark) toward the ideal target point.
 class CompositionOverlay extends StatelessWidget {
   const CompositionOverlay({
     super.key,
@@ -51,15 +52,19 @@ class _CompositionPainter extends CustomPainter {
   final double tiltDegrees;
   final double levelToleranceDegrees;
 
-  static const _aligned = Color(0xFFB8FF5C); // glowing green/gold accent
-  static const _neutral = Colors.white70;
+  static const _aligned = Color(
+    0xFFB8FF5C,
+  ); // glowing green accent, used once aligned
+  // Aesthetic yellow used for the Framed-style target framing box while the
+  // subject is not yet aligned with the suggested composition.
+  static const _targetGold = Color(0xFFFFC94A);
 
   @override
   void paint(Canvas canvas, Size size) {
     _paintThirdsGrid(canvas, size);
     _paintTargetFrame(canvas, size);
     _paintObjectBox(canvas, size);
-    _paintDirectionArrow(canvas, size);
+    _paintDirectionGuide(canvas, size);
     _paintHorizonLeveler(canvas, size);
   }
 
@@ -92,30 +97,51 @@ class _CompositionPainter extends CustomPainter {
     }
   }
 
+  /// Draws the suggested composition target as a rounded, gently glowing
+  /// rectangle -- solid green once aligned, dashed gold (ala the Framed app)
+  /// while the photographer is still adjusting.
   void _paintTargetFrame(Canvas canvas, Size size) {
-    final color = guidance.isAligned ? _aligned : _neutral;
-    final paint = Paint()
+    final isAligned = guidance.isAligned;
+    final color = isAligned ? _aligned : _targetGold;
+    final rrect = RRect.fromRectAndRadius(
+      guidance.targetRect,
+      const Radius.circular(16),
+    );
+    final path = Path()..addRRect(rrect);
+
+    // Soft outer glow: a wider, blurred, low-alpha stroke drawn first so the
+    // crisp main stroke reads as "glowing" rather than just colored.
+    final glowPaint = Paint()
+      ..color = color.withValues(alpha: 0.45)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = isAligned ? 10 : 8
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8);
+    if (isAligned) {
+      canvas.drawRRect(rrect, glowPaint);
+    } else {
+      _drawDashedPath(canvas, path, glowPaint);
+    }
+
+    final mainPaint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = guidance.isAligned ? 3 : 1.5;
-
-    if (guidance.isAligned) {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(
-          guidance.targetRect,
-          const Radius.circular(8),
-        ),
-        paint,
-      );
+      ..strokeWidth = isAligned ? 3 : 2.2;
+    if (isAligned) {
+      canvas.drawRRect(rrect, mainPaint);
     } else {
-      _drawDashedRect(canvas, guidance.targetRect, paint);
+      _drawDashedPath(canvas, path, mainPaint);
     }
   }
 
-  void _drawDashedRect(Canvas canvas, Rect rect, Paint paint) {
-    const dashLength = 8.0;
-    const gapLength = 6.0;
-    final path = Path()..addRect(rect);
+  /// Strokes [path] as a dashed line, used for both the dashed target frame
+  /// and the subject-to-target direction guide.
+  void _drawDashedPath(
+    Canvas canvas,
+    Path path,
+    Paint paint, {
+    double dashLength = 8,
+    double gapLength = 6,
+  }) {
     for (final metric in path.computeMetrics()) {
       var distance = 0.0;
       while (distance < metric.length) {
@@ -130,8 +156,9 @@ class _CompositionPainter extends CustomPainter {
     final rect = guidance.objectRect;
     if (rect == null) return;
     final paint = Paint()
-      ..color = (guidance.isAligned ? _aligned : Colors.amberAccent)
-          .withValues(alpha: 0.9)
+      ..color = (guidance.isAligned ? _aligned : _targetGold).withValues(
+        alpha: 0.9,
+      )
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2;
     canvas.drawRRect(
@@ -140,40 +167,51 @@ class _CompositionPainter extends CustomPainter {
     );
   }
 
-  void _paintDirectionArrow(Canvas canvas, Size size) {
+  /// Draws a dashed guide line from the subject's current focus point to the
+  /// ideal Rule-of-Thirds target inside the gold framing box, capped with a
+  /// small "+" cross mark on the target and a solid dot on the subject --
+  /// mirrors the Framed app's live composition nudge.
+  void _paintDirectionGuide(Canvas canvas, Size size) {
     if (guidance.isAligned || !guidance.hasSubject) return;
     final from = guidance.objectRect?.center;
     final to = guidance.targetCenter;
     if (from == null) return;
     if ((to - from).distance < 12) return;
 
-    final paint = Paint()
+    final linePaint = Paint()
       ..color = _aligned
-      ..strokeWidth = 3
+      ..strokeWidth = 2.5
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round;
-
-    canvas.drawLine(from, to, paint);
-
-    final angle = (to - from).direction;
-    const arrowSize = 14.0;
-    final tip = to;
-    final left =
-        tip - Offset(math.cos(angle - 0.5), math.sin(angle - 0.5)) * arrowSize;
-    final right =
-        tip - Offset(math.cos(angle + 0.5), math.sin(angle + 0.5)) * arrowSize;
-
-    final arrowPaint = Paint()
-      ..color = _aligned
-      ..style = PaintingStyle.fill;
-    canvas.drawPath(
+    _drawDashedPath(
+      canvas,
       Path()
-        ..moveTo(tip.dx, tip.dy)
-        ..lineTo(left.dx, left.dy)
-        ..lineTo(right.dx, right.dy)
-        ..close(),
-      arrowPaint,
+        ..moveTo(from.dx, from.dy)
+        ..lineTo(to.dx, to.dy),
+      linePaint,
+      dashLength: 6,
+      gapLength: 5,
     );
+
+    // "+" cross mark at the ideal target point.
+    const crossHalf = 9.0;
+    final crossPaint = Paint()
+      ..color = _aligned
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(
+      to - const Offset(crossHalf, 0),
+      to + const Offset(crossHalf, 0),
+      crossPaint,
+    );
+    canvas.drawLine(
+      to - const Offset(0, crossHalf),
+      to + const Offset(0, crossHalf),
+      crossPaint,
+    );
+
+    // Solid dot marking the subject's current focus point.
+    canvas.drawCircle(from, 5, Paint()..color = _aligned);
   }
 
   void _paintHorizonLeveler(Canvas canvas, Size size) {

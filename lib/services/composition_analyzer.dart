@@ -1,13 +1,21 @@
 import 'dart:math' as math;
 
-import 'package:google_mlkit_object_detection/google_mlkit_object_detection.dart';
 import 'package:material_ui/material_ui.dart' show Offset, Rect, Size;
 
 import '../models/composition_guidance.dart';
 
-/// Analyzes ML Kit [DetectedObject] results and turns them into actionable,
-/// screen-space composition guidance (Rule of Thirds / symmetry, direction
-/// arrows, alignment state and an aesthetic crop suggestion).
+/// Analyzes raw subject bounding boxes -- in *raw* (un-rotated) camera-sensor
+/// pixel space -- and turns them into actionable, screen-space composition
+/// guidance (Rule of Thirds / symmetry, direction arrows, alignment state and
+/// an aesthetic crop suggestion).
+///
+/// Deliberately decoupled from any specific detector: on Android,
+/// `CameraScreen` feeds it `google_mlkit_object_detection`'s
+/// `DetectedObject.boundingBox`es; on iOS, it feeds it the single salient
+/// region returned by the native Apple Vision saliency method channel (see
+/// `CameraScreen._analyzeFrameWithVision`). Both ends up as a plain
+/// `List<Rect>`, so this analyzer never needs to import or reference any
+/// platform-specific detector package.
 ///
 /// All the trigonometry needed to go from raw camera-sensor pixel space to
 /// on-screen UI space lives here, so the rest of the app only has to deal
@@ -38,17 +46,21 @@ class CompositionAnalyzer {
 
   /// Runs the full analysis pipeline for a single camera frame.
   ///
-  /// - [detectedObjects]: raw ML Kit results for this frame, in *raw*
-  ///   (un-rotated) camera image pixel space.
-  /// - [imageSize]: width/height of the camera image that was fed to the
-  ///   detector (same space as [DetectedObject.boundingBox]).
+  /// - [boundingBoxes]: raw subject bounding boxes for this frame, in *raw*
+  ///   (un-rotated) camera image pixel space. On Android this is every
+  ///   `DetectedObject.boundingBox` from ML Kit; on iOS it's the single
+  ///   salient region reported by the native Apple Vision saliency channel
+  ///   (already converted from normalized fractions back into this same
+  ///   raw-pixel space using [imageSize]).
+  /// - [imageSize]: width/height of the camera image the boxes were computed
+  ///   against.
   /// - [screenSize]: size, in logical pixels, of the preview area on screen.
   /// - [sensorOrientation]: `CameraDescription.sensorOrientation` of the
   ///   active (back) camera, in degrees (0/90/180/270).
   /// - [targetAspectRatio]: width/height of the aesthetic crop the user
   ///   picked (4:5, 3:4 or 16:9).
   CompositionGuidance analyze({
-    required List<DetectedObject> detectedObjects,
+    required List<Rect> boundingBoxes,
     required Size imageSize,
     required Size screenSize,
     required int sensorOrientation,
@@ -56,21 +68,21 @@ class CompositionAnalyzer {
   }) {
     final defaultTarget = _defaultTargetRect(screenSize, targetAspectRatio);
 
-    if (detectedObjects.isEmpty ||
+    if (boundingBoxes.isEmpty ||
         imageSize.width <= 0 ||
         imageSize.height <= 0) {
       return CompositionGuidance.noSubject(targetRect: defaultTarget);
     }
 
-    // 1) Pick the most prominent object (largest on-screen area). This is
-    // the subject the photographer most likely intends to capture.
-    DetectedObject? primary;
+    // 1) Pick the most prominent box (largest on-screen area). This is the
+    // subject the photographer most likely intends to capture.
+    Rect? primaryRaw;
     Rect? primaryScreenRect;
     double primaryArea = -1;
 
-    for (final object in detectedObjects) {
+    for (final box in boundingBoxes) {
       final screenRect = _mapRectToScreen(
-        object.boundingBox,
+        box,
         imageSize,
         sensorOrientation,
         screenSize,
@@ -78,12 +90,12 @@ class CompositionAnalyzer {
       final area = screenRect.width * screenRect.height;
       if (area > primaryArea) {
         primaryArea = area;
-        primary = object;
+        primaryRaw = box;
         primaryScreenRect = screenRect;
       }
     }
 
-    if (primary == null || primaryScreenRect == null) {
+    if (primaryRaw == null || primaryScreenRect == null) {
       return CompositionGuidance.noSubject(targetRect: defaultTarget);
     }
 
@@ -135,13 +147,13 @@ class CompositionAnalyzer {
     final isAligned = isPositioned && isProportioned;
 
     final message = isAligned
-        ? 'Perfect Frame! Tekan Jepret'
+        ? 'Komposisi Estetik Pas! Jepret'
         : _buildMessage(horizontalDirection, verticalDirection, distanceHint);
 
     // 4) Aesthetic crop suggestion, expressed as fractions of the upright
     // captured photo (see [CompositionGuidance.cropRectFraction] docs).
     final cropFraction = _suggestCropFraction(
-      objectRaw: primary.boundingBox,
+      objectRaw: primaryRaw,
       imageSize: imageSize,
       sensorOrientation: sensorOrientation,
       targetAspectRatio: targetAspectRatio,
@@ -166,13 +178,17 @@ class CompositionAnalyzer {
     DistanceHint distanceHint,
   ) {
     final parts = <String>[];
-    if (horizontal == GuidanceDirection.left) parts.add('Geser ke Kiri');
-    if (horizontal == GuidanceDirection.right) parts.add('Geser ke Kanan');
-    if (vertical == GuidanceDirection.up) parts.add('Arahkan ke Atas');
-    if (vertical == GuidanceDirection.down) parts.add('Arahkan ke Bawah');
+    if (horizontal == GuidanceDirection.left) parts.add('Geser kamera ke kiri');
+    if (horizontal == GuidanceDirection.right) {
+      parts.add('Geser kamera ke kanan');
+    }
+    if (vertical == GuidanceDirection.up) parts.add('Geser kamera ke atas');
+    if (vertical == GuidanceDirection.down) {
+      parts.add('Geser kamera ke bawah');
+    }
     if (distanceHint == DistanceHint.moveCloser) parts.add('Dekatkan kamera');
     if (distanceHint == DistanceHint.moveBack) parts.add('Mundur sedikit');
-    if (parts.isEmpty) return 'Perfect Frame! Tekan Jepret';
+    if (parts.isEmpty) return 'Komposisi Estetik Pas! Jepret';
     return parts.join(' & ');
   }
 
@@ -197,12 +213,7 @@ class CompositionAnalyzer {
     final x2 = screenSize.width * 2 / 3;
     final y1 = screenSize.height / 3;
     final y2 = screenSize.height * 2 / 3;
-    return [
-      Offset(x1, y1),
-      Offset(x2, y1),
-      Offset(x1, y2),
-      Offset(x2, y2),
-    ];
+    return [Offset(x1, y1), Offset(x2, y1), Offset(x1, y2), Offset(x2, y2)];
   }
 
   /// Picks the Rule-of-Thirds point closest to [objectCenter], so the
