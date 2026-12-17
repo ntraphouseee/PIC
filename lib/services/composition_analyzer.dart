@@ -20,6 +20,22 @@ import '../models/composition_guidance.dart';
 /// All the trigonometry needed to go from raw camera-sensor pixel space to
 /// on-screen UI space lives here, so the rest of the app only has to deal
 /// with ready-to-draw [Rect]s.
+///
+/// The framing heuristics are deliberately modeled on how a human
+/// photographer, the kind of aesthetic framing curated on Pinterest, would
+/// actually compose a shot, rather than mechanically snapping every subject
+/// to the same fixed grid:
+/// - Off-center, rule-of-thirds placement for a dynamic, editorial feel on
+///   small/medium subjects; centered symmetry for a subject that already
+///   dominates the frame, where symmetry reads better than a third.
+/// - Headroom and side margins that adapt to the subject's own shape (tall
+///   subjects get generous headroom like a portrait; wide subjects get
+///   balanced side margins like a group or landscape shot).
+/// - Negative space that scales with distance: a small, far subject reads
+///   as an establishing shot and gets extra breathing room, while a large,
+///   close subject gets a tighter, more intimate crop.
+/// - Guidance copy that explains why a nudge helps the shot (negative
+///   space, headroom, a stronger focal point) instead of a bare directive.
 class CompositionAnalyzer {
   CompositionAnalyzer({
     this.minAreaFraction = 0.10,
@@ -146,9 +162,13 @@ class CompositionAnalyzer {
     final isProportioned = distanceHint == DistanceHint.none;
     final isAligned = isPositioned && isProportioned;
 
-    final message = isAligned
-        ? 'Komposisi Estetik Pas! Jepret'
-        : _buildMessage(horizontalDirection, verticalDirection, distanceHint);
+    final message = _buildMessage(
+      horizontalDirection,
+      verticalDirection,
+      distanceHint,
+      useSymmetry,
+      isAligned,
+    );
 
     // 4) Aesthetic crop suggestion, expressed as fractions of the upright
     // captured photo (see [CompositionGuidance.cropRectFraction] docs).
@@ -157,6 +177,7 @@ class CompositionAnalyzer {
       imageSize: imageSize,
       sensorOrientation: sensorOrientation,
       targetAspectRatio: targetAspectRatio,
+      areaFraction: areaFraction,
     );
 
     return CompositionGuidance(
@@ -176,19 +197,51 @@ class CompositionAnalyzer {
     GuidanceDirection horizontal,
     GuidanceDirection vertical,
     DistanceHint distanceHint,
+    bool useSymmetry,
+    bool isAligned,
   ) {
+    if (isAligned) {
+      return useSymmetry
+          ? 'Simetris & rapi di tengah. Jepret!'
+          : 'Komposisi estetik pas di titik emas. Jepret!';
+    }
+
     final parts = <String>[];
-    if (horizontal == GuidanceDirection.left) parts.add('Geser kamera ke kiri');
+    if (horizontal == GuidanceDirection.left) {
+      parts.add(
+        useSymmetry
+            ? 'Geser kamera ke kiri agar simetris'
+            : 'Geser kamera ke kiri, beri ruang negatif',
+      );
+    }
     if (horizontal == GuidanceDirection.right) {
-      parts.add('Geser kamera ke kanan');
+      parts.add(
+        useSymmetry
+            ? 'Geser kamera ke kanan agar simetris'
+            : 'Geser kamera ke kanan, beri ruang negatif',
+      );
     }
-    if (vertical == GuidanceDirection.up) parts.add('Geser kamera ke atas');
+    if (vertical == GuidanceDirection.up) {
+      parts.add(
+        useSymmetry
+            ? 'Geser kamera ke atas'
+            : 'Geser kamera ke atas untuk headroom pas',
+      );
+    }
     if (vertical == GuidanceDirection.down) {
-      parts.add('Geser kamera ke bawah');
+      parts.add(
+        useSymmetry
+            ? 'Geser kamera ke bawah'
+            : 'Geser kamera ke bawah, kurangi ruang kosong',
+      );
     }
-    if (distanceHint == DistanceHint.moveCloser) parts.add('Dekatkan kamera');
-    if (distanceHint == DistanceHint.moveBack) parts.add('Mundur sedikit');
-    if (parts.isEmpty) return 'Komposisi Estetik Pas! Jepret';
+    if (distanceHint == DistanceHint.moveCloser) {
+      parts.add('Dekatkan kamera, subjek jadi fokus utama');
+    }
+    if (distanceHint == DistanceHint.moveBack) {
+      parts.add('Mundur sedikit, beri ruang bernapas di sekitar subjek');
+    }
+    if (parts.isEmpty) return 'Komposisi estetik pas. Jepret!';
     return parts.join(' & ');
   }
 
@@ -312,6 +365,7 @@ class CompositionAnalyzer {
     required Size imageSize,
     required int sensorOrientation,
     required double targetAspectRatio,
+    required double areaFraction,
   }) {
     final rotatedSize = _rotatedImageSize(imageSize, sensorOrientation);
     final p1 = _rotatePoint(objectRaw.topLeft, imageSize, sensorOrientation);
@@ -327,11 +381,31 @@ class CompositionAnalyzer {
       math.max(p1.dy, p2.dy),
     );
 
-    // Breathing room around the subject: generous on top (headroom) and a
-    // bit less on the sides/bottom, like a human-composed portrait shot.
-    const sideMargin = 0.35; // 35% of subject size on left/right
-    const topMargin = 0.55; // extra headroom above the subject
-    const bottomMargin = 0.25;
+    // Breathing room is shaped around the subject the way a photographer
+    // would naturally frame it, instead of one fixed margin for every shot:
+    //
+    // - Subject shape: a tall/narrow subject (a person, a single flower)
+    //   reads as a portrait and wants generous headroom above; a
+    //   wide/horizontal subject (a group, a pet lying down) reads as a
+    //   landscape-style shot and looks better with its space distributed
+    //   evenly left/right instead of stacked on top.
+    // - Subject distance: a small, far-away subject reads as an
+    //   establishing/environmental shot, which aesthetic photography
+    //   references usually give extra negative space; a large, close
+    //   subject already fills the frame and looks best with a tighter,
+    //   more intimate crop instead of padding it further.
+    final subjectAspect = subjectRect.width / subjectRect.height;
+    final isTallSubject = subjectAspect < 0.85;
+    final isWideSubject = subjectAspect > 1.25;
+
+    final breathingRoom = areaFraction < 0.2
+        ? 1.25
+        : (areaFraction > 0.45 ? 0.85 : 1.0);
+
+    final sideMargin = (isWideSubject ? 0.45 : 0.32) * breathingRoom;
+    final topMargin =
+        (isTallSubject ? 0.6 : (isWideSubject ? 0.3 : 0.5)) * breathingRoom;
+    final bottomMargin = (isWideSubject ? 0.3 : 0.22) * breathingRoom;
 
     var left = subjectRect.left - subjectRect.width * sideMargin;
     var right = subjectRect.right + subjectRect.width * sideMargin;
