@@ -8,9 +8,36 @@ import 'package:material_ui/material_ui.dart';
 import '../utils/image_processing.dart';
 import '../utils/web_download.dart';
 
+/// Signature lime accent reused from `CompositionOverlay`'s "aligned" color,
+/// kept consistent across the live camera flow and this result screen.
+const Color _accentLime = Color(0xFFB8FF5C);
+
+/// Deep, soft-black surface (not pure #000) used as the gallery-style
+/// backdrop the photo card floats on, mirroring the Framed app's look.
+const Color _surfaceBlack = Color(0xFF0A0A0B);
+
+const _monthAbbreviations = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+];
+
 /// Shows the captured photo auto-cropped to the chosen aesthetic framing,
 /// with optional white gallery border + warm film filter, and a save
 /// button that writes the final image to the device's photo gallery.
+///
+/// Visually styled as a minimalist Polaroid-style card floating on a dark
+/// surface, with a small metadata caption below -- in the spirit of the
+/// Framed photography app.
 class ResultScreen extends StatefulWidget {
   const ResultScreen({
     super.key,
@@ -52,6 +79,7 @@ class _ResultScreenState extends State<ResultScreen> {
   bool _addWhiteBorder = true;
   bool _applyWarmFilter = true;
   String? _error;
+  late final DateTime _capturedAt = DateTime.now();
 
   @override
   void initState() {
@@ -154,20 +182,47 @@ class _ResultScreenState extends State<ResultScreen> {
     _loadAndProcess();
   }
 
+  /// Maps [widget.aspectRatio] back to the short label shown to the user
+  /// (e.g. "4:5"), matching `CameraScreen`'s aspect-ratio picker options.
+  String get _aspectRatioLabel {
+    const tolerance = 0.01;
+    if ((widget.aspectRatio - 4 / 5).abs() < tolerance) return '4:5';
+    if ((widget.aspectRatio - 3 / 4).abs() < tolerance) return '3:4';
+    if ((widget.aspectRatio - 9 / 16).abs() < tolerance) return '16:9';
+    return widget.aspectRatio.toStringAsFixed(2);
+  }
+
+  String get _capturedAtLabel {
+    final d = _capturedAt;
+    final month = _monthAbbreviations[d.month - 1];
+    final hour = d.hour.toString().padLeft(2, '0');
+    final minute = d.minute.toString().padLeft(2, '0');
+    return '${d.day} $month ${d.year} • $hour:$minute';
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: _surfaceBlack,
       appBar: AppBar(
-        backgroundColor: Colors.black,
+        backgroundColor: _surfaceBlack,
         elevation: 0,
-        title: const Text('Hasil Jepretan'),
+        foregroundColor: Colors.white,
+        title: const Text(
+          'Hasil Jepretan',
+          style: TextStyle(fontWeight: FontWeight.w600),
+        ),
         centerTitle: true,
       ),
       body: SafeArea(
         child: Column(
           children: [
-            Expanded(child: Center(child: _buildPreview())),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: _buildPhotoCard()),
+              ),
+            ),
             _buildControls(),
           ],
         ),
@@ -175,74 +230,206 @@ class _ResultScreenState extends State<ResultScreen> {
     );
   }
 
-  Widget _buildPreview() {
+  Widget _buildPhotoCard() {
     if (_error != null) {
       return Padding(
         padding: const EdgeInsets.all(24),
-        child: Text(
-          _error!,
-          textAlign: TextAlign.center,
-          style: const TextStyle(color: Colors.redAccent),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.error_outline_rounded,
+              color: Color(0xFFFF8A80),
+              size: 32,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              _error!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Color(0xFFFF8A80)),
+            ),
+          ],
         ),
       );
     }
     final bytes = _processedBytes;
     if (bytes == null || _isProcessing) {
-      return const CircularProgressIndicator(color: Colors.white70);
+      return const SizedBox(
+        height: 320,
+        child: Center(child: CircularProgressIndicator(color: Colors.white70)),
+      );
     }
-    return Hero(
-      tag: 'result-photo',
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: Image.memory(bytes, fit: BoxFit.contain),
-      ),
+
+    // When the white border is baked into the processed JPEG, a near-sharp
+    // corner radius reads as an actual printed photo. Without it, a softer
+    // rounded card feels more like a modern app surface.
+    final cardRadius = _addWhiteBorder ? 3.0 : 16.0;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Hero(
+          tag: 'result-photo',
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: MediaQuery.sizeOf(context).width * 0.86,
+            ),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(cardRadius),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.55),
+                    blurRadius: 36,
+                    offset: const Offset(0, 18),
+                  ),
+                ],
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(cardRadius),
+                child: Image.memory(bytes, fit: BoxFit.contain),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+        _buildCaption(),
+      ],
+    );
+  }
+
+  Widget _buildCaption() {
+    return Column(
+      children: [
+        const Text(
+          'AESTHETIC CAM',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 3,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '$_capturedAtLabel  ·  $_aspectRatioLabel',
+          style: TextStyle(
+            color: Colors.white.withValues(alpha: 0.55),
+            fontSize: 12.5,
+            fontFamily: 'monospace',
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
     );
   }
 
   Widget _buildControls() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SwitchListTile.adaptive(
-            value: _addWhiteBorder,
-            onChanged: _isProcessing ? null : _toggleBorder,
-            activeThumbColor: const Color(0xFFB8FF5C),
-            title: const Text(
-              'Bingkai Putih Galeri',
-              style: TextStyle(color: Colors.white),
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        border: Border(top: BorderSide(color: Colors.white12, width: 1)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildToggleRow(
+              title: 'Bingkai Putih Galeri',
+              subtitle: 'Bingkai putih minimalis ala cetakan foto',
+              value: _addWhiteBorder,
+              onChanged: _isProcessing ? null : _toggleBorder,
             ),
-            contentPadding: EdgeInsets.zero,
-          ),
-          SwitchListTile.adaptive(
-            value: _applyWarmFilter,
-            onChanged: _isProcessing ? null : _toggleFilter,
-            activeThumbColor: const Color(0xFFB8FF5C),
-            title: const Text(
-              'Filter Film Hangat',
-              style: TextStyle(color: Colors.white),
+            const Divider(color: Colors.white12, height: 1),
+            _buildToggleRow(
+              title: 'Filter Film Hangat',
+              subtitle: 'Nuansa warna hangat & kontras lembut',
+              value: _applyWarmFilter,
+              onChanged: _isProcessing ? null : _toggleFilter,
             ),
-            contentPadding: EdgeInsets.zero,
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: (_isProcessing || _isSaving || _processedBytes == null)
-                  ? null
-                  : _onSavePressed,
-              icon: _isSaving
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.download_rounded),
-              label: Text(_isSaving ? 'Menyimpan...' : 'Simpan ke Galeri'),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: _accentLime,
+                  foregroundColor: Colors.black,
+                  disabledBackgroundColor: _accentLime.withValues(alpha: 0.3),
+                  disabledForegroundColor: Colors.black45,
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  textStyle: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15,
+                  ),
+                ),
+                onPressed:
+                    (_isProcessing || _isSaving || _processedBytes == null)
+                    ? null
+                    : _onSavePressed,
+                icon: _isSaving
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.black54,
+                        ),
+                      )
+                    : const Icon(Icons.download_rounded),
+                label: Text(_isSaving ? 'Menyimpan...' : 'Simpan ke Galeri'),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildToggleRow({
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+  }) {
+    return MergeSemantics(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.5),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Switch.adaptive(
+              value: value,
+              onChanged: onChanged,
+              activeThumbColor: _accentLime,
+            ),
+          ],
+        ),
       ),
     );
   }
