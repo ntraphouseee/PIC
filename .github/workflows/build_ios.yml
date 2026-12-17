@@ -4,11 +4,19 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch: {}
 
 jobs:
   build-ios:
     name: Build unsigned iOS IPA
-    runs-on: macos-latest
+    # Pinned to a specific GA image instead of `macos-latest`. At the time
+    # of writing, `macos-latest` points to the brand-new macOS 26 arm64
+    # image, which (per GitHub's own runner-capacity notice) can leave
+    # jobs queued for a long time before they even start, which looks
+    # identical to a hang/crash from the Actions UI. `macos-15` is the
+    # previous-generation GA image with more available capacity.
+    runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -17,7 +25,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: 'stable'
+          channel: "stable"
           cache: true
 
       - name: Flutter doctor

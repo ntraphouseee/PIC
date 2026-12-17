@@ -119,8 +119,8 @@ private enum SaliencyAnalyzer {
     uvData: Data,
     uvBytesPerRow: Int
   ) -> CVPixelBuffer? {
-    let attributes: [CFString: Any] = [
-      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+    let attributes: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:] as CFDictionary
     ]
     var pixelBuffer: CVPixelBuffer?
     let status = CVPixelBufferCreate(
