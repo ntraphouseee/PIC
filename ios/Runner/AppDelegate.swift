@@ -36,7 +36,11 @@ import Vision
 }
 
 /// Bridges throttled live-preview camera frames from Dart into Apple's
-/// on-device Vision saliency models, entirely natively.
+/// on-device Vision saliency model, entirely natively, implementing an
+/// "Aesthetic Composition Finder": instead of just reporting a raw detected
+/// bounding box, this computes a ready-to-draw, Framed-app-style ideal
+/// composition frame (`targetBox`) centered on the most visually striking
+/// point in the scene.
 ///
 /// Dart (`_analyzeFrameWithVision`) ships the raw bi-planar `yuv420`
 /// (`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`) plane bytes exactly as
@@ -45,12 +49,12 @@ import Vision
 /// half-resolution interleaved chroma (CbCr).
 private enum SaliencyAnalyzer {
   /// Handles the `"analyzeFrame"` method call end-to-end: rebuilds a
-  /// `CVPixelBuffer` from the raw Y/UV plane bytes, runs both
-  /// `VNGenerateAttentionBasedSaliencyImageRequest` and
-  /// `VNGenerateObjectnessBasedSaliencyImageRequest` on a background queue,
-  /// and resolves with the single most prominent/aesthetic bounding box,
-  /// normalized (0.0-1.0) and already converted from Vision's bottom-left
-  /// origin to Flutter's top-left origin.
+  /// `CVPixelBuffer` from the raw Y/UV plane bytes, runs
+  /// `VNGenerateAttentionBasedSaliencyImageRequest` on a background queue to
+  /// find the single most visually interesting point in the frame, and
+  /// resolves with a stable, proportional `targetBox` built around that
+  /// point -- normalized (0.0-1.0) and already converted from Vision's
+  /// bottom-left origin to Flutter's top-left origin.
   ///
   /// Never throws back to Dart as a `FlutterError`: any failure (missing
   /// arguments, pixel buffer allocation failure, no salient region found)
@@ -72,6 +76,17 @@ private enum SaliencyAnalyzer {
       return
     }
 
+    // Aspect ratio (width / height) of the crop the user currently has
+    // selected in `CameraScreen` (e.g. 0.8 for 4:5, 0.75 for 3:4, 0.5625 for
+    // 16:9) -- falls back to the 4:5 default if Dart didn't send one.
+    let rawAspectRatio = args["aspectRatio"] as? Double
+    let aspectRatio = (rawAspectRatio != nil && rawAspectRatio! > 0) ? rawAspectRatio! : 0.8
+    // `CameraDescription.sensorOrientation` of the active camera, needed to
+    // know whether the raw (un-rotated) sensor frame's axes are swapped
+    // relative to the final upright display, so the ideal box's width/height
+    // fractions below line up with [aspectRatio] once Dart rotates them.
+    let sensorOrientation = (args["sensorOrientation"] as? Int) ?? 0
+
     DispatchQueue.global(qos: .userInitiated).async {
       guard
         let pixelBuffer = makePixelBuffer(
@@ -87,15 +102,21 @@ private enum SaliencyAnalyzer {
         return
       }
 
-      let box = detectMostSalientBox(in: pixelBuffer)
+      let targetBox = computeAestheticTargetBox(
+        in: pixelBuffer,
+        aspectRatio: aspectRatio,
+        sensorOrientation: sensorOrientation
+      )
       DispatchQueue.main.async {
-        if let box = box {
+        if let box = targetBox {
           result([
             "hasSubject": true,
-            "x": Double(box.origin.x),
-            "y": Double(box.origin.y),
-            "width": Double(box.width),
-            "height": Double(box.height),
+            "targetBox": [
+              "x": Double(box.origin.x),
+              "y": Double(box.origin.y),
+              "width": Double(box.width),
+              "height": Double(box.height),
+            ],
           ])
         } else {
           result(["hasSubject": false])
@@ -195,87 +216,67 @@ private enum SaliencyAnalyzer {
     return true
   }
 
-  /// Runs both Apple Vision saliency models (raw sensor orientation, no
-  /// rotation applied -- rotation math stays centralized in Dart's
-  /// `CompositionAnalyzer`) and returns whichever single salient region is
-  /// largest, converted from Vision's normalized bottom-left-origin
-  /// `boundingBox` to Flutter's normalized top-left-origin convention.
-  private static func detectMostSalientBox(in pixelBuffer: CVPixelBuffer) -> CGRect? {
-    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+  /// Ideal composition box size, as a fraction of the raw frame's own width, is always kept in this range so the drawn target frame reads as a clean, Framed-app-style crop suggestion -- never so large it crowds the top/bottom safe areas, never so small it looks like a random sliver.
+  private static let minTargetWidthFraction: CGFloat = 0.42
+  private static let maxTargetWidthFraction: CGFloat = 0.60
 
+  /// Runs `VNGenerateAttentionBasedSaliencyImageRequest` (raw sensor orientation, no rotation applied -- rotation math stays centralized in Dart's `CompositionAnalyzer`/`CameraScreen`) to find the single most visually interesting point in the frame, then builds a stable "Best Aesthetic Crop Frame" centered on that point: an ideal composition target box sized to `aspectRatio` and clamped between `minTargetWidthFraction` and `maxTargetWidthFraction` of the frame's width, so it never gets used as a raw, unpredictable bounding box.
+  ///
+  /// Returned as a normalized (0.0-1.0) `CGRect` already converted from Vision's bottom-left-origin convention to Flutter's top-left-origin convention.
+  private static func computeAestheticTargetBox(
+    in pixelBuffer: CVPixelBuffer,
+    aspectRatio: Double,
+    sensorOrientation: Int
+  ) -> CGRect? {
+    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
     let attentionRequest = VNGenerateAttentionBasedSaliencyImageRequest()
-    let objectnessRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
 
     do {
-      try handler.perform([objectnessRequest, attentionRequest])
+      try handler.perform([attentionRequest])
     } catch {
       return nil
     }
 
-    // Prefer whichever model actually found something; when both do, pick
-    // the larger box since it is the more confidently "primary" subject.
-    let objectnessBox = largestSalientBox(in: objectnessRequest.results)
-    let attentionBox = largestSalientBox(in: attentionRequest.results)
-
-    let visionBox: CGRect?
-    switch (objectnessBox, attentionBox) {
-    case let (o?, a?):
-      visionBox = (o.width * o.height) >= (a.width * a.height) ? o : a
-    case let (o?, nil):
-      visionBox = o
-    case let (nil, a?):
-      visionBox = a
-    default:
-      visionBox = nil
+    // The single most visually striking region Vision found, per the attention-based (human-gaze-prediction) saliency model -- this is the point the ideal composition box gets centered on, not used directly as the drawn box.
+    guard
+      let observation = attentionRequest.results?.first,
+      let salientObject = observation.salientObjects?.first
+    else {
+      return nil
     }
 
-    guard let box = visionBox else { return nil }
-    // Vision's `boundingBox` is normalized with a bottom-left origin;
-    // Flutter (and the rest of this app's composition math) expects
-    // top-left, hence the vertical flip below.
-    return CGRect(
-      x: box.origin.x,
-      y: 1.0 - box.origin.y - box.height,
-      width: box.width,
-      height: box.height
+    let salientBox = salientObject.boundingBox
+    // Vision's `boundingBox` is normalized with a bottom-left origin; Flutter (and the rest of this app's composition math) expects top-left, hence the vertical flip of the center's Y below.
+    let centerX = salientBox.midX
+    let centerY = 1.0 - salientBox.midY
+
+    // The raw sensor frame may be rotated 90/270 degrees relative to the final upright display (`sensorOrientation`); when it is, its own width/height axes are swapped relative to `aspectRatio`, which is always expressed in upright/display terms.
+    let isSwapped = sensorOrientation % 180 != 0
+
+    // Pick the ideal upright width as a fraction of the *display* width, driven by how large the salient subject itself already reads (so the box still responds to the scene), clamped into the aesthetic range.
+    let salientWidthFraction = isSwapped ? Double(salientBox.height) : Double(salientBox.width)
+    let idealDisplayWidthFraction = min(
+      maxTargetWidthFraction,
+      max(minTargetWidthFraction, CGFloat(salientWidthFraction))
     )
-  }
+    let idealDisplayHeightFraction = idealDisplayWidthFraction / CGFloat(aspectRatio)
 
-  /// A salient box covering (almost) the entire frame on both axes is not a
-  /// confidently-framed subject -- it is Vision's saliency heat-map failing
-  /// to separate a clear foreground subject from the background, and
-  /// handing that box straight to the Dart composition overlay used to draw
-  /// a near-fullscreen target frame that always nudged the photographer to
-  /// "mundur sedikit" (move back) no matter how far they already were.
-  private static let maxConfidentBoxFraction: CGFloat = 0.85
+    // Convert the ideal display-space width/height fractions back into the raw sensor frame's own (possibly axis-swapped) width/height fractions.
+    let targetWidthFraction = isSwapped ? idealDisplayHeightFraction : idealDisplayWidthFraction
+    let targetHeightFraction = isSwapped ? idealDisplayWidthFraction : idealDisplayHeightFraction
 
-  /// Picks the largest-area salient rectangle across every observation's
-  /// `salientObjects`, ignoring any box so large on both axes
-  /// ([maxConfidentBoxFraction]) that it reads as "the whole frame" rather
-  /// than a distinct subject -- the caller falls back to the aesthetic
-  /// default crop box (centered, sized to the chosen aspect ratio) in that
-  /// case, exactly as it already does when no saliency result exists at all.
-  private static func largestSalientBox(
-    in observations: [VNSaliencyImageObservation]?
-  ) -> CGRect? {
-    guard let observations = observations else { return nil }
-    var best: CGRect?
-    for observation in observations {
-      guard let objects = observation.salientObjects else { continue }
-      for object in objects {
-        let box = object.boundingBox
-        if box.width > maxConfidentBoxFraction && box.height > maxConfidentBoxFraction {
-          continue
-        }
-        if let current = best {
-          if box.width * box.height > current.width * current.height {
-            best = box
-          }
-        } else {
-          best = box
-        }
-      }
-    }
-    return best
+    var originX = centerX - targetWidthFraction / 2
+    var originY = centerY - targetHeightFraction / 2
+
+    // Keep the box fully inside the normalized frame -- this is what keeps it "rapi" (tidy) and never clipped against an edge, which reads as sitting flush against the top/bottom of the screen.
+    originX = min(max(originX, 0), max(0, 1 - targetWidthFraction))
+    originY = min(max(originY, 0), max(0, 1 - targetHeightFraction))
+
+    return CGRect(
+      x: originX,
+      y: originY,
+      width: min(targetWidthFraction, 1),
+      height: min(targetHeightFraction, 1)
+    )
   }
 }

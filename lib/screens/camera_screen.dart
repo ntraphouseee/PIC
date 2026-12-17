@@ -117,17 +117,35 @@ class _CameraScreenState extends State<CameraScreen>
   DateTime _lastVisionAt = DateTime.fromMillisecondsSinceEpoch(0);
   static const _visionThrottle = Duration(milliseconds: 450);
 
-  // Smart auto-zoom (iOS only, driven by the Vision saliency box) plus the
-  // always-available manual zoom presets (all platforms, see `_zoomPresets`).
+  // Smart auto-zoom (iOS only, driven by the Vision saliency "Best
+  // Aesthetic Crop Frame" target box) plus the always-available manual zoom
+  // presets (all platforms, see `_zoomPresets`).
   double _deviceMinZoom = 1;
   double _deviceMaxZoom = 1;
   double _autoZoomCap = 1;
   double _currentZoomLevel = 1;
   DateTime _manualZoomUntil = DateTime.fromMillisecondsSinceEpoch(0);
   static const _autoZoomMaxLevel = 2.5;
-  static const _autoZoomSubjectThreshold = 0.28;
+  // Auto-zoom only kicks in once the target box's center is at least this
+  // close to the fixed crosshair (screen center)...
+  static const _autoZoomCenterDistanceThreshold = 0.12;
+  // ...and is still narrower than this fraction of the screen width.
+  static const _autoZoomWidthThreshold = 0.72;
   static const _autoZoomStep = 0.12;
   static const _manualZoomOverrideDuration = Duration(seconds: 4);
+
+  // iOS-only state for the native Vision "Best Aesthetic Crop Frame" target
+  // box (see `_analyzeFrameWithVision`): an EMA-smoothed screen-space rect
+  // so the drawn frame glides calmly instead of jumping between frames, and
+  // the latest crosshair-to-target offsets driving both the auto-zoom
+  // trigger above and the single-line bottom instruction (see
+  // `_iosShortInstruction`).
+  Rect? _smoothedTargetRect;
+  static const _targetSmoothingFactor = 0.2;
+  double _iosOffsetDx = 0;
+  double _iosOffsetDy = 0;
+  double _iosCenterDistance = 1;
+  double _iosWidthFraction = 0;
 
   Size _screenSize = Size.zero;
   AspectRatioOption _selectedAspectRatio = _aspectRatioOptions.first;
@@ -563,14 +581,19 @@ class _CameraScreenState extends State<CameraScreen>
 
   /// Sends a throttled `yuv420` camera frame to the native Apple Vision
   /// saliency method channel (`com.pic.vision/saliency`, implemented in
-  /// `ios/Runner/AppDelegate.swift` with `VNGenerateAttentionBasedSaliencyImageRequest`
-  /// / `VNGenerateObjectnessBasedSaliencyImageRequest`) and turns the
-  /// response into the exact same [CompositionGuidance] shape the
-  /// Android/ML Kit path produces, so both platforms share one
-  /// `CompositionAnalyzer` and one `CompositionOverlay`.
+  /// `ios/Runner/AppDelegate.swift` with
+  /// `VNGenerateAttentionBasedSaliencyImageRequest`) and turns the native
+  /// "Best Aesthetic Crop Frame" `targetBox` it returns into this screen's
+  /// Framed-style Aesthetic Composition Finder guidance: a smoothed,
+  /// on-screen target box plus how far the fixed screen-center crosshair
+  /// currently sits from it.
   ///
   /// iOS-only: only ever invoked from `_onCameraImage` when `_isIOS` is
-  /// true. Never calls `google_mlkit_object_detection` in any way.
+  /// true. Never calls `google_mlkit_object_detection` in any way, and
+  /// deliberately bypasses `CompositionAnalyzer.analyze`'s Rule-of-Thirds
+  /// recentering -- the native box is already ideally sized/centered, so it
+  /// is mapped straight onto the screen instead
+  /// (`CompositionAnalyzer.mapRawRectToScreen`).
   Future<void> _analyzeFrameWithVision(CameraImage image) async {
     final controller = _controller;
     if (controller == null) return;
@@ -580,6 +603,7 @@ class _CameraScreenState extends State<CameraScreen>
     if (image.planes.length < 2) return;
     final yPlane = image.planes[0];
     final uvPlane = image.planes[1];
+    final sensorOrientation = controller.description.sensorOrientation;
 
     try {
       final response = await _visionChannel.invokeMapMethod<String, dynamic>(
@@ -591,58 +615,127 @@ class _CameraScreenState extends State<CameraScreen>
           'yBytesPerRow': yPlane.bytesPerRow,
           'uvBytes': uvPlane.bytes,
           'uvBytesPerRow': uvPlane.bytesPerRow,
+          'aspectRatio': _selectedAspectRatio.ratio,
+          'sensorOrientation': sensorOrientation,
         },
       );
       if (!mounted || _screenSize == Size.zero || response == null) return;
 
       final hasSubject = response['hasSubject'] == true;
-      var boundingBoxes = const <Rect>[];
-      var widthFraction = 0.0;
-      var heightFraction = 0.0;
+      final rawTargetBox = response['targetBox'];
+      final nx = (rawTargetBox is Map)
+          ? (rawTargetBox['x'] as num?)?.toDouble()
+          : null;
+      final ny = (rawTargetBox is Map)
+          ? (rawTargetBox['y'] as num?)?.toDouble()
+          : null;
+      final nw = (rawTargetBox is Map)
+          ? (rawTargetBox['width'] as num?)?.toDouble()
+          : null;
+      final nh = (rawTargetBox is Map)
+          ? (rawTargetBox['height'] as num?)?.toDouble()
+          : null;
 
-      if (hasSubject) {
-        final nx = (response['x'] as num?)?.toDouble();
-        final ny = (response['y'] as num?)?.toDouble();
-        final nw = (response['width'] as num?)?.toDouble();
-        final nh = (response['height'] as num?)?.toDouble();
-        if (nx != null &&
-            ny != null &&
-            nw != null &&
-            nh != null &&
-            nw.isFinite &&
-            nh.isFinite &&
-            nw > 0 &&
-            nh > 0) {
-          widthFraction = nw;
-          heightFraction = nh;
-          // Vision's normalized (0..1, already top-left-origin -- converted
-          // natively) box is relative to the exact same raw sensor frame
-          // Dart already knows the pixel size of, so it maps back into raw
-          // sensor-pixel space exactly like ML Kit's `boundingBox` does,
-          // letting `CompositionAnalyzer` treat both platforms identically.
-          boundingBoxes = [
-            Rect.fromLTWH(
-              nx * image.width,
-              ny * image.height,
-              nw * image.width,
-              nh * image.height,
-            ),
-          ];
-        }
+      if (!hasSubject ||
+          nx == null ||
+          ny == null ||
+          nw == null ||
+          nh == null ||
+          !nx.isFinite ||
+          !ny.isFinite ||
+          !nw.isFinite ||
+          !nh.isFinite ||
+          nw <= 0 ||
+          nh <= 0) {
+        _smoothedTargetRect = null;
+        final guidance = _analyzer.analyze(
+          boundingBoxes: const [],
+          imageSize: Size(image.width.toDouble(), image.height.toDouble()),
+          screenSize: _screenSize,
+          sensorOrientation: sensorOrientation,
+          targetAspectRatio: _selectedAspectRatio.ratio,
+        );
+        if (mounted) setState(() => _guidance = guidance);
+        return;
       }
 
-      final guidance = _analyzer.analyze(
-        boundingBoxes: boundingBoxes,
-        imageSize: Size(image.width.toDouble(), image.height.toDouble()),
+      // Native fraction (0..1, raw/un-rotated sensor space, already
+      // top-left-origin) -> raw sensor-pixel rect -> on-screen rect, using
+      // the exact same rotation + `BoxFit.cover` math applied to every
+      // detected Android/ML Kit box.
+      final fractionRect = Rect.fromLTWH(nx, ny, nw, nh);
+      final imageSize = Size(image.width.toDouble(), image.height.toDouble());
+      final rawPixelRect = Rect.fromLTWH(
+        fractionRect.left * imageSize.width,
+        fractionRect.top * imageSize.height,
+        fractionRect.width * imageSize.width,
+        fractionRect.height * imageSize.height,
+      );
+      final screenRect = _analyzer.mapRawRectToScreen(
+        rawRect: rawPixelRect,
+        imageSize: imageSize,
+        sensorOrientation: sensorOrientation,
         screenSize: _screenSize,
-        sensorOrientation: controller.description.sensorOrientation,
-        targetAspectRatio: _selectedAspectRatio.ratio,
+      );
+
+      // EMA smoothing (~0.2) so the drawn target glides calmly instead of
+      // jumping frame-to-frame; the very first detection snaps straight in.
+      final previous = _smoothedTargetRect;
+      final smoothed = previous == null
+          ? screenRect
+          : Rect.lerp(previous, screenRect, _targetSmoothingFactor)!;
+      _smoothedTargetRect = smoothed;
+
+      // How far the fixed screen-center crosshair currently sits from the
+      // smoothed target box's center, normalized by screen size, plus how
+      // wide the box reads on screen -- drives both auto-zoom below and the
+      // single-line bottom instruction (`_iosShortInstruction`).
+      final screenCenter = Offset(
+        _screenSize.width / 2,
+        _screenSize.height / 2,
+      );
+      final targetCenter = smoothed.center;
+      final dxNorm = (targetCenter.dx - screenCenter.dx) / _screenSize.width;
+      final dyNorm = (targetCenter.dy - screenCenter.dy) / _screenSize.height;
+      final distanceNorm = math.sqrt(dxNorm * dxNorm + dyNorm * dyNorm);
+      final widthFraction = smoothed.width / _screenSize.width;
+      _iosOffsetDx = dxNorm;
+      _iosOffsetDy = dyNorm;
+      _iosCenterDistance = distanceNorm;
+      _iosWidthFraction = widthFraction;
+
+      final isLevel = _tiltDegrees.abs() <= 2;
+      final isZoomedEnough =
+          widthFraction >= _autoZoomWidthThreshold ||
+          _autoZoomCap <= _deviceMinZoom;
+      final isAligned =
+          distanceNorm < _autoZoomCenterDistanceThreshold &&
+          isZoomedEnough &&
+          isLevel;
+
+      final cropRectFraction = _analyzer.mapRawFractionRectToUpright(
+        fractionRect: fractionRect,
+        sensorOrientation: sensorOrientation,
+      );
+
+      final guidance = CompositionGuidance(
+        hasSubject: true,
+        isAligned: isAligned,
+        horizontalDirection: dxNorm.abs() <= _autoZoomCenterDistanceThreshold
+            ? GuidanceDirection.none
+            : (dxNorm > 0 ? GuidanceDirection.right : GuidanceDirection.left),
+        verticalDirection: dyNorm.abs() <= _autoZoomCenterDistanceThreshold
+            ? GuidanceDirection.none
+            : (dyNorm > 0 ? GuidanceDirection.down : GuidanceDirection.up),
+        distanceHint: DistanceHint.none,
+        message: isAligned ? 'Perfect! Tap shutter' : 'Auto-zooming...',
+        objectRect: null,
+        targetRect: smoothed,
+        cropRectFraction: cropRectFraction,
       );
       if (mounted) setState(() => _guidance = guidance);
 
-      if (hasSubject) {
-        await _maybeAutoZoom(widthFraction, heightFraction);
-      }
+      await _maybeAutoZoom(distanceNorm, widthFraction);
     } on MissingPluginException {
       // No native handler registered (e.g. a non-iOS/test target that
       // somehow reached this iOS-only path) -- ignore, next frame retries.
@@ -652,24 +745,23 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
-  /// Smoothly, incrementally raises camera zoom when the Vision-detected
-  /// subject is smaller than [_autoZoomSubjectThreshold] of the frame in
-  /// either dimension, capped at [_autoZoomCap] (device max, hard-limited to
-  /// [_autoZoomMaxLevel] so the image always stays reasonably sharp).
-  /// Backs off automatically whenever the user has recently overridden zoom
-  /// manually (see [_onManualZoomSelected]).
+  /// Smoothly, incrementally raises camera zoom once the "Best Aesthetic
+  /// Crop Frame" target box's center is within [_autoZoomCenterDistanceThreshold]
+  /// of the fixed screen-center crosshair *and* the box is still narrower
+  /// than [_autoZoomWidthThreshold] of the screen, capped at [_autoZoomCap]
+  /// (device max, hard-limited to [_autoZoomMaxLevel] so the image always
+  /// stays reasonably sharp). Backs off automatically whenever the user has
+  /// recently overridden zoom manually (see [_onManualZoomSelected]).
   Future<void> _maybeAutoZoom(
+    double centerDistanceNorm,
     double widthFraction,
-    double heightFraction,
   ) async {
     final controller = _controller;
     if (controller == null || !_isIOS) return;
     if (DateTime.now().isBefore(_manualZoomUntil)) return;
     if (_autoZoomCap <= _deviceMinZoom) return;
-    if (widthFraction >= _autoZoomSubjectThreshold &&
-        heightFraction >= _autoZoomSubjectThreshold) {
-      return;
-    }
+    if (centerDistanceNorm >= _autoZoomCenterDistanceThreshold) return;
+    if (widthFraction >= _autoZoomWidthThreshold) return;
     final target = (_currentZoomLevel + _autoZoomStep).clamp(
       _deviceMinZoom,
       _autoZoomCap,
@@ -745,6 +837,10 @@ class _CameraScreenState extends State<CameraScreen>
                 if (kIsWeb) ...[
                   _buildWebTiltSlider(),
                   const SizedBox(height: 12),
+                ],
+                if (_status == _CameraStatus.ready) ...[
+                  _buildCompositionInstruction(),
+                  const SizedBox(height: 10),
                 ],
                 if (!kIsWeb &&
                     _status == _CameraStatus.ready &&
@@ -932,23 +1028,23 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
+  /// Only shown while the camera is still initializing; once it's `ready`,
+  /// the single-line [_buildCompositionInstruction] above the zoom chips
+  /// takes over as the one and only on-screen instruction.
   Widget _buildStatusPill() {
-    final isLevel = _tiltDegrees.abs() <= 2;
-    final isPerfect = _guidance.isAligned && isLevel;
-    final message = _composePillMessage(isLevel);
-    final color = isPerfect ? const Color(0xFFB8FF5C) : Colors.white;
+    if (_status == _CameraStatus.ready) return const SizedBox.shrink();
     return AnimatedContainer(
       duration: const Duration(milliseconds: 200),
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: 0.55),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withValues(alpha: 0.6)),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.6)),
       ),
-      child: Text(
-        message,
+      child: const Text(
+        'Menyiapkan kamera...',
         style: TextStyle(
-          color: color,
+          color: Colors.white,
           fontWeight: FontWeight.w600,
           fontSize: 13,
           letterSpacing: 0.2,
@@ -957,19 +1053,82 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  String _composePillMessage(bool isLevel) {
+  /// Builds the single bottom instruction line shown just above the zoom
+  /// chips -- replaces the old stacked `&`-joined status-pill text with
+  /// exactly one short, actionable message at a time.
+  Widget _buildCompositionInstruction() {
+    final message = _shortInstruction();
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 200),
+      child: Text(
+        message,
+        key: ValueKey(message),
+        textAlign: TextAlign.center,
+        style: const TextStyle(
+          color: Colors.white,
+          fontWeight: FontWeight.w600,
+          fontSize: 13,
+          letterSpacing: 0.2,
+          shadows: [Shadow(color: Colors.black54, blurRadius: 6)],
+        ),
+      ),
+    );
+  }
+
+  /// Picks exactly one short instruction string for the current frame --
+  /// never stacks multiple hints together.
+  String _shortInstruction() {
     if (_status != _CameraStatus.ready) return 'Menyiapkan kamera...';
-    if (_guidance.isAligned && isLevel) return 'Komposisi Estetik Pas! Jepret';
-    final parts = <String>[];
-    if (!_guidance.isAligned) {
-      if (_isIOS && _guidance.distanceHint == DistanceHint.moveCloser) {
-        parts.add('Mendekat / Auto-zoom...');
-      } else {
-        parts.add(_guidance.message);
-      }
+    final isLevel = _tiltDegrees.abs() <= 2;
+    if (_isIOS) return _iosShortInstruction(isLevel);
+    if (!_guidance.hasSubject) return 'Arahkan kamera ke objek utama';
+    if (_guidance.isAligned) {
+      return isLevel ? 'Komposisi pas! Jepret' : 'Luruskan HP dulu';
     }
-    if (!isLevel) parts.add('Luruskan HP');
-    return parts.join(' & ');
+    if (_guidance.horizontalDirection == GuidanceDirection.left) {
+      return 'Geser kamera ke kiri';
+    }
+    if (_guidance.horizontalDirection == GuidanceDirection.right) {
+      return 'Geser kamera ke kanan';
+    }
+    if (_guidance.verticalDirection == GuidanceDirection.up) {
+      return 'Geser kamera ke atas';
+    }
+    if (_guidance.verticalDirection == GuidanceDirection.down) {
+      return 'Geser kamera ke bawah';
+    }
+    if (_guidance.distanceHint == DistanceHint.moveCloser) {
+      return 'Dekatkan kamera ke subjek';
+    }
+    if (_guidance.distanceHint == DistanceHint.moveBack) {
+      return 'Mundur sedikit';
+    }
+    return isLevel ? 'Komposisi pas! Jepret' : 'Luruskan HP dulu';
+  }
+
+  /// iOS-specific single instruction, driven by the authoritative per-frame
+  /// crosshair-to-target offsets computed in [_analyzeFrameWithVision]
+  /// (rather than re-deriving them from [_guidance]): picks the single axis
+  /// with the largest offset, then falls through to auto-zoom/level/shutter
+  /// messaging once the crosshair is close enough to the target center.
+  String _iosShortInstruction(bool isLevel) {
+    if (!_guidance.hasSubject || _screenSize == Size.zero) {
+      return 'Arahkan kamera ke objek utama';
+    }
+    if (_iosCenterDistance >= _autoZoomCenterDistanceThreshold) {
+      return _iosOffsetDx.abs() >= _iosOffsetDy.abs()
+          ? (_iosOffsetDx > 0
+                ? 'Geser kamera ke kanan'
+                : 'Geser kamera ke kiri')
+          : (_iosOffsetDy > 0
+                ? 'Geser kamera ke bawah'
+                : 'Geser kamera ke atas');
+    }
+    if (_iosWidthFraction < _autoZoomWidthThreshold &&
+        _autoZoomCap > _deviceMinZoom) {
+      return 'Auto-zooming...';
+    }
+    return isLevel ? 'Perfect! Tap shutter' : 'Luruskan HP dulu';
   }
 
   Widget _buildAspectRatioSelector() {
@@ -1037,6 +1196,7 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   void _onAspectRatioSelected(AspectRatioOption option) {
+    _smoothedTargetRect = null;
     setState(() => _selectedAspectRatio = option);
   }
 

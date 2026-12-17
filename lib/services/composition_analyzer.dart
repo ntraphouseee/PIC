@@ -357,6 +357,56 @@ class CompositionAnalyzer {
     );
   }
 
+  /// Maps a raw (un-rotated, raw-sensor-pixel-space) rectangle straight into
+  /// on-screen logical-pixel space, using the exact same rotation +
+  /// `BoxFit.cover` math [analyze] applies to every detected bounding box.
+  ///
+  /// Exposed publicly so `CameraScreen`'s iOS-only Aesthetic Composition
+  /// Finder pipeline can map the native Apple Vision `targetBox` (already
+  /// ideally sized/centered by `AppDelegate.swift`) straight onto the
+  /// screen, without being re-centered through the Rule-of-Thirds/symmetry
+  /// logic [analyze] applies when deciding where a *detected subject*
+  /// should ideally go.
+  Rect mapRawRectToScreen({
+    required Rect rawRect,
+    required Size imageSize,
+    required int sensorOrientation,
+    required Size screenSize,
+  }) {
+    return _mapRectToScreen(rawRect, imageSize, sensorOrientation, screenSize);
+  }
+
+  /// Rotates a raw (un-rotated), *normalized* (0..1) fraction rectangle into
+  /// upright, normalized fraction space.
+  ///
+  /// Used to turn the native Vision `targetBox` fraction straight into the
+  /// final aesthetic crop fraction handed to `ResultScreen`: it mirrors the
+  /// rotation half of [_suggestCropFraction] but skips its extra
+  /// breathing-room margins, since the iOS target box already has the right
+  /// size and aspect ratio baked in natively.
+  Rect mapRawFractionRectToUpright({
+    required Rect fractionRect,
+    required int sensorOrientation,
+  }) {
+    const unitSquare = Size(1, 1);
+    final p1 = _rotatePoint(
+      fractionRect.topLeft,
+      unitSquare,
+      sensorOrientation,
+    );
+    final p2 = _rotatePoint(
+      fractionRect.bottomRight,
+      unitSquare,
+      sensorOrientation,
+    );
+    return Rect.fromLTRB(
+      math.min(p1.dx, p2.dx),
+      math.min(p1.dy, p2.dy),
+      math.max(p1.dx, p2.dx),
+      math.max(p1.dy, p2.dy),
+    );
+  }
+
   /// Builds an aesthetic crop box (as 0..1 fractions of the upright image)
   /// around [objectRaw] with proportional headroom, matching
   /// [targetAspectRatio].
