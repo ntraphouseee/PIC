@@ -11,9 +11,21 @@ import 'package:sensors_plus/sensors_plus.dart';
 
 import '../models/composition_guidance.dart';
 import '../services/composition_analyzer.dart';
+import '../utils/image_processing.dart' show estimateMeanLuminance;
 import '../utils/web_photo_generator.dart';
 import '../widgets/composition_overlay.dart';
 import 'result_screen.dart';
+
+/// A still capture averaging below this normalized luminance is treated as a
+/// failed "black frame" (see `_onShutterPressed`), not a genuinely dark but
+/// valid night shot -- real low-light photos still carry far more tonal
+/// variation than the near-zero, almost-flat output this bug produces.
+const double _blackFrameLuminanceThreshold = 0.03;
+
+/// How many *extra* attempts to allow after a black-frame is detected,
+/// beyond the initial capture, before giving up and showing the result
+/// as-is -- keeps the shutter from ever looping indefinitely.
+const int _maxBlackFrameRetries = 2;
 
 enum _CameraStatus { initializing, ready, error }
 
@@ -1044,12 +1056,27 @@ class _CameraScreenState extends State<CameraScreen>
       if (controller.value.isStreamingImages) {
         await controller.stopImageStream();
       }
-      final file = await controller.takePicture();
+      // Short settle delay plus the black-frame check and automatic
+      // retry below work around a known, unresolved upstream camera
+      // plugin bug where takePicture() intermittently returns an almost
+      // fully black JPEG on some devices even though the live preview
+      // looked normal (see flutter/flutter#195584). There is no proper
+      // fix at the Flutter API level yet, so detect-and-retake is the
+      // best available mitigation.
+      await Future.delayed(const Duration(milliseconds: 250));
+      var bytes = await (await controller.takePicture()).readAsBytes();
+      var attempt = 0;
+      while (attempt < _maxBlackFrameRetries &&
+          await _isLikelyBlackFrame(bytes)) {
+        attempt++;
+        await Future.delayed(const Duration(milliseconds: 200));
+        bytes = await (await controller.takePicture()).readAsBytes();
+      }
       if (!mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => ResultScreen(
-            imageFile: file,
+            imageBytes: bytes,
             cropRectFraction: cropRectFraction,
             aspectRatio: aspectRatio,
           ),
@@ -1079,10 +1106,24 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
-  /// Web's shutter action: since there is no real sensor to capture from,
-  /// a full-color aesthetic JPEG is generated on a background isolate
-  /// (via `compute`) and handed to [ResultScreen] as raw bytes instead of
-  /// an `XFile`.
+  /// True when jpegBytes decode to a suspiciously dark image, signaling
+  /// the known camera plugin black-frame bug rather than a real,
+  /// intentionally dark scene. Runs the decode off the UI thread, and
+  /// fails safe (returns false, meaning assume fine) on any error so a
+  /// broken brightness check can never block the capture flow.
+  Future<bool> _isLikelyBlackFrame(Uint8List jpegBytes) async {
+    try {
+      final meanLuminance = await compute(estimateMeanLuminance, jpegBytes);
+      if (meanLuminance == null) return false;
+      return meanLuminance < _blackFrameLuminanceThreshold;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Web shutter action: since there is no real sensor to capture from, a
+  /// full-color aesthetic JPEG is generated on a background isolate and
+  /// handed to ResultScreen as raw bytes instead of a real captured file.
   Future<void> _onWebShutterPressed() async {
     if (_isCapturing) return;
     setState(() => _isCapturing = true);

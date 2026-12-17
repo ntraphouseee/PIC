@@ -129,6 +129,40 @@ Uint8List processAestheticPhoto(AestheticProcessingRequest request) {
 /// ever dividing by (or multiplying/rounding) a non-positive dimension.
 bool _hasValidDimensions(int width, int height) => width > 0 && height > 0;
 
+/// Mean normalized luminance (0..1) of a JPEG, used to detect the rare but
+/// known `camera` plugin bug where `takePicture()` returns an almost-solid-
+/// black still frame (sensor/pipeline glitch -- see upstream
+/// flutter/flutter#195584) even though the live preview looked fine.
+///
+/// Decodes [jpegBytes], downsizes to a small thumbnail first (cheap: this
+/// only needs to be roughly right, not pixel-perfect), then averages every
+/// pixel's `luminanceNormalized`. Designed to run via `compute()` so the
+/// decode never blocks the UI thread. Returns `null` if the bytes can't be
+/// decoded at all, so callers can simply skip the black-frame check instead
+/// of treating a decode failure as "definitely black".
+double? estimateMeanLuminance(Uint8List jpegBytes) {
+  final decoded = img.decodeImage(jpegBytes);
+  if (decoded == null || !_hasValidDimensions(decoded.width, decoded.height)) {
+    return null;
+  }
+  const sampleSize = 32;
+  final thumbnail = img.copyResize(
+    decoded,
+    width: sampleSize,
+    height: sampleSize,
+  );
+  if (thumbnail.isEmpty) return null;
+
+  var total = 0.0;
+  var count = 0;
+  for (final pixel in thumbnail) {
+    total += pixel.luminanceNormalized;
+    count++;
+  }
+  if (count == 0) return null;
+  return total / count;
+}
+
 /// Clamps a crop fraction into the valid `0..1` range, returning `null`
 /// when [value] is `NaN`/`Infinity` (and therefore unusable) instead of
 /// ever passing it on to a `.round()`/`.clamp()` call.
