@@ -20,7 +20,7 @@ import Vision
     // the iOS replacement for `google_mlkit_object_detection`, which is
     // Android-only -- no third-party ML dependency is used here at all,
     // only Apple's own on-device `Vision` framework.
-    let messenger = engineBridge.applicationRegistrar.messenger
+    let messenger = engineBridge.applicationRegistrar.messenger()
     let visionChannel = FlutterMethodChannel(
       name: "com.pic.vision/saliency",
       binaryMessenger: messenger
