@@ -241,9 +241,20 @@ private enum SaliencyAnalyzer {
     )
   }
 
+  /// A salient box covering (almost) the entire frame on both axes is not a
+  /// confidently-framed subject -- it is Vision's saliency heat-map failing
+  /// to separate a clear foreground subject from the background, and
+  /// handing that box straight to the Dart composition overlay used to draw
+  /// a near-fullscreen target frame that always nudged the photographer to
+  /// "mundur sedikit" (move back) no matter how far they already were.
+  private static let maxConfidentBoxFraction: CGFloat = 0.85
+
   /// Picks the largest-area salient rectangle across every observation's
-  /// `salientObjects`, since a single saliency request can return multiple
-  /// candidate heat-map regions.
+  /// `salientObjects`, ignoring any box so large on both axes
+  /// ([maxConfidentBoxFraction]) that it reads as "the whole frame" rather
+  /// than a distinct subject -- the caller falls back to the aesthetic
+  /// default crop box (centered, sized to the chosen aspect ratio) in that
+  /// case, exactly as it already does when no saliency result exists at all.
   private static func largestSalientBox(
     in observations: [VNSaliencyImageObservation]?
   ) -> CGRect? {
@@ -253,6 +264,9 @@ private enum SaliencyAnalyzer {
       guard let objects = observation.salientObjects else { continue }
       for object in objects {
         let box = object.boundingBox
+        if box.width > maxConfidentBoxFraction && box.height > maxConfidentBoxFraction {
+          continue
+        }
         if let current = best {
           if box.width * box.height > current.width * current.height {
             best = box

@@ -80,16 +80,7 @@ Uint8List processAestheticPhoto(AestheticProcessingRequest request) {
 
     if (request.applyWarmFilter &&
         _hasValidDimensions(image.width, image.height)) {
-      image = img.adjustColor(
-        image,
-        saturation: 1.12,
-        contrast: 1.05,
-        brightness: 1.02,
-        // A gentle orange/red cast plus a slight cool shadow push mimics a
-        // simple warm filmic grade without needing a full LUT.
-        whites: img.ColorRgb8(255, 244, 230),
-        blacks: img.ColorRgb8(10, 8, 12),
-      );
+      image = _applyWarmFilter(image);
     }
 
     if (request.addWhiteBorder &&
@@ -122,6 +113,31 @@ Uint8List processAestheticPhoto(AestheticProcessingRequest request) {
       img.encodeJpg(fallback, quality: request.jpegQuality),
     );
   }
+}
+
+/// Applies a very soft, safe warm color grade: a gentle per-channel RGB
+/// multiply (push red/green up slightly, pull blue down slightly) plus a
+/// touch of saturation for a filmic feel.
+///
+/// Deliberately avoids `img.adjustColor`'s `blacks`/`whites` parameters: in
+/// `image` 4.13.1, passing `blacks`/`whites` without also passing `mids`
+/// leaves every channel's midtone gamma at `1.0 / (1.0 + 2.0 * (0 - 0.5))`
+/// = `1.0 / 0.0` = infinity, which turns the per-pixel `pow(x, infinity)`
+/// remap into a hard black/white threshold, exactly the broken look this
+/// replaces. A plain per-channel multiply has no such edge case:
+/// `PixelUint8.r/g/b` setters already clamp to 0..255, so the result can
+/// never overflow/underflow no matter how bright the source pixel is.
+img.Image _applyWarmFilter(img.Image image) {
+  const redFactor = 1.05;
+  const greenFactor = 1.02;
+  const blueFactor = 0.94;
+  for (final pixel in image) {
+    pixel
+      ..r = pixel.r * redFactor
+      ..g = pixel.g * greenFactor
+      ..b = pixel.b * blueFactor;
+  }
+  return img.adjustColor(image, saturation: 1.08);
 }
 
 /// True when [width]/[height] are usable pixel dimensions: strictly

@@ -59,13 +59,71 @@ class _CompositionPainter extends CustomPainter {
   // subject is not yet aligned with the suggested composition.
   static const _targetGold = Color(0xFFFFC94A);
 
+  // Fractions of the painter's own size (== the full screen, since this
+  // overlay sits outside `CameraScreen`'s `SafeArea`) kept clear of the
+  // target/object boxes so they never visually touch the status pill at the
+  // top or the zoom/aspect/shutter control row at the bottom, no matter how
+  // large a detected subject's own on-screen box happened to be.
+  static const _topSafeInsetFraction = 0.12;
+  static const _bottomSafeInsetFraction = 0.26;
+  static const _sideSafeInsetFraction = 0.05;
+
   @override
   void paint(Canvas canvas, Size size) {
+    final safeTargetRect = _clampToSafeViewport(guidance.targetRect, size);
     _paintThirdsGrid(canvas, size);
-    _paintTargetFrame(canvas, size);
+    _paintTargetFrame(canvas, safeTargetRect);
     _paintObjectBox(canvas, size);
-    _paintDirectionGuide(canvas, size);
+    _paintDirectionGuide(canvas, safeTargetRect);
     _paintHorizonLeveler(canvas, size);
+  }
+
+  /// Shrinks and/or repositions [rect] so it always fits fully inside a safe
+  /// interior of [screenSize] -- clear of [_topSafeInsetFraction]/
+  /// [_bottomSafeInsetFraction]/[_sideSafeInsetFraction] on every edge.
+  ///
+  /// A detected subject can legitimately fill most of the raw camera frame
+  /// (a close-up portrait, a large object), and the target box mirrors that
+  /// subject's own on-screen size -- without this clamp, that box could
+  /// stretch from under the status pill all the way to the shutter row.
+  /// Oversized boxes are scaled down around their own center, preserving
+  /// aspect ratio, instead of just clipped, so the drawn frame always stays
+  /// a clean rounded rectangle.
+  Rect _clampToSafeViewport(Rect rect, Size screenSize) {
+    if (screenSize.width <= 0 || screenSize.height <= 0) return rect;
+
+    final safeLeft = screenSize.width * _sideSafeInsetFraction;
+    final safeRight = screenSize.width * (1 - _sideSafeInsetFraction);
+    final safeTop = screenSize.height * _topSafeInsetFraction;
+    final safeBottom = screenSize.height * (1 - _bottomSafeInsetFraction);
+    final safeWidth = safeRight - safeLeft;
+    final safeHeight = safeBottom - safeTop;
+    if (safeWidth <= 0 || safeHeight <= 0) return rect;
+
+    var width = rect.width;
+    var height = rect.height;
+    if (width <= 0 || height <= 0) {
+      return Rect.fromLTWH(safeLeft, safeTop, safeWidth, safeHeight);
+    }
+
+    // Scale down (never up) around the rect's own center so an oversized
+    // box shrinks to fit while keeping its aspect ratio and intended focus
+    // point.
+    final shrink = math.min(
+      1.0,
+      math.min(safeWidth / width, safeHeight / height),
+    );
+    width *= shrink;
+    height *= shrink;
+    final center = rect.center;
+
+    // Re-center, then nudge fully inside the safe interior on each axis.
+    var left = center.dx - width / 2;
+    var top = center.dy - height / 2;
+    left = left.clamp(safeLeft, math.max(safeLeft, safeRight - width));
+    top = top.clamp(safeTop, math.max(safeTop, safeBottom - height));
+
+    return Rect.fromLTWH(left, top, width, height);
   }
 
   void _paintThirdsGrid(Canvas canvas, Size size) {
@@ -100,11 +158,11 @@ class _CompositionPainter extends CustomPainter {
   /// Draws the suggested composition target as a rounded, gently glowing
   /// rectangle -- solid green once aligned, dashed gold (ala the Framed app)
   /// while the photographer is still adjusting.
-  void _paintTargetFrame(Canvas canvas, Size size) {
+  void _paintTargetFrame(Canvas canvas, Rect targetRect) {
     final isAligned = guidance.isAligned;
     final color = isAligned ? _aligned : _targetGold;
     final rrect = RRect.fromRectAndRadius(
-      guidance.targetRect,
+      targetRect,
       const Radius.circular(16),
     );
     final path = Path()..addRRect(rrect);
@@ -171,10 +229,10 @@ class _CompositionPainter extends CustomPainter {
   /// ideal Rule-of-Thirds target inside the gold framing box, capped with a
   /// small "+" cross mark on the target and a solid dot on the subject --
   /// mirrors the Framed app's live composition nudge.
-  void _paintDirectionGuide(Canvas canvas, Size size) {
+  void _paintDirectionGuide(Canvas canvas, Rect targetRect) {
     if (guidance.isAligned || !guidance.hasSubject) return;
     final from = guidance.objectRect?.center;
-    final to = guidance.targetCenter;
+    final to = targetRect.center;
     if (from == null) return;
     if ((to - from).distance < 12) return;
 
